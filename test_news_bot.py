@@ -21,6 +21,76 @@ ATOM = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Trump announc
 
 def main():
     assertions = 0
+    # v4.4: scheduled BLS warnings + closed-candle measurements, offline only.
+    with tempfile.TemporaryDirectory() as folder:
+        db = Path(folder) / 'live_macro.db'
+        event_time = dt.datetime(2026,12,4,13,30,tzinfo=dt.timezone.utc)
+        start = event_time - dt.timedelta(minutes=15)
+        bls = b'<html><body>Friday, December 4, 2026 08:30 AM Employment Situation for November 2026</body></html>'
+        def fake_bls(url,cap,timeout):
+            return bls
+        result = impact.live_macro_refresh(db,start,fetch=fake_bls)
+        eid='BLS-NFP-2026-12-04'
+        assert result['verified']==1; assertions+=1
+        assert impact.live_macro_due(db,start)==[(eid,'pre')]; assertions+=1
+        msg=impact.live_macro_message(db,eid,'pre')
+        assert '15 минут' in msg and '15:30' in msg and 'не прогноз long/short' in msg.lower(); assertions+=1
+        impact.live_macro_ack(db,eid,'pre')
+        assert impact.live_macro_due(db,start)==[]; assertions+=1
+        # Spot API fixture includes FUTURE candles, which must be ignored.
+        minute=int(event_time.timestamp())//60
+        bars=[]
+        for m in range(minute-2,minute+62):
+            price=100.0
+            if m==minute: price=100.2
+            if m==minute+4: price=100.4
+            if m==minute+14: price=99.7
+            if m==minute+29: price=99.8
+            if m==minute+59: price=100.5
+            bars.append([m*60000,str(price),str(price+.1),str(price-.1),str(price),
+                         '10',m*60000+59999,'1000','1','1','1','0'])
+        def fake_prices(url,cap,timeout):
+            assert 'data-api.binance.vision' in url
+            return json.dumps(bars).encode()
+        assert impact.live_macro_collect(db,event_time+dt.timedelta(seconds=30),fetch=fake_prices)['new_prices']==0; assertions+=1
+        assert impact.live_macro_collect(db,event_time+dt.timedelta(minutes=1,seconds=6),fetch=fake_prices)['new_prices']==1; assertions+=1
+        assert impact.live_macro_collect(db,event_time+dt.timedelta(minutes=15,seconds=16),fetch=fake_prices)['new_prices']==2; assertions+=1
+        assert impact.live_macro_due(db,event_time+dt.timedelta(minutes=15,seconds=16))==[(eid,'15m')]; assertions+=1
+        report15=impact.live_macro_message(db,eid,'15m')
+        assert 'Смена направления' in report15 and '15м: -0.30%' in report15; assertions+=1
+        impact.live_macro_ack(db,eid,'15m')
+        assert impact.live_macro_due(db,event_time+dt.timedelta(minutes=15,seconds=17))==[]; assertions+=1
+        assert impact.live_macro_collect(db,event_time+dt.timedelta(minutes=60,seconds=16),fetch=fake_prices)['new_prices']==2; assertions+=1
+        report60=impact.live_macro_message(db,eid,'60m')
+        assert '60м: +0.50%' in report60 and '30м: -0.20%' in report60; assertions+=1
+        assert impact.live_macro_due(db,event_time+dt.timedelta(minutes=60,seconds=16))==[(eid,'60m')]; assertions+=1
+        impact.live_macro_ack(db,eid,'60m')
+        assert impact.live_macro_due(db,event_time+dt.timedelta(minutes=60,seconds=18))==[]; assertions+=1
+        with sqlite3.connect(db) as conn:
+            saved=conn.execute('SELECT minutes FROM live_macro_prices ORDER BY minutes').fetchall()
+        assert saved==[(1,),(5,),(15,),(30,),(60,)]; assertions+=1
+        assert 'NFP' in impact.live_macro_latest(db,event_time+dt.timedelta(minutes=61)); assertions+=1
+        assert 'NFP' in impact.live_macro_status(db,start); assertions+=1
+        assert impact.live_macro_due(db,event_time-dt.timedelta(minutes=5))==[]; assertions+=1
+        # Scheduled event removed from the verified calendar must not alert.
+        with sqlite3.connect(db) as conn:
+            conn.execute('INSERT INTO live_macro_events '
+                '(event_id,kind,scheduled_utc,calendar_url,verified_utc) VALUES(?,?,?,?,?)',
+                ('BLS-PPI-2026-12-15','PPI','2026-12-15T13:30:00+00:00',
+                 'https://www.bls.gov/schedule/2026/',start.isoformat()))
+        impact.live_macro_refresh(db,start,fetch=fake_bls)
+        with sqlite3.connect(db) as conn:
+            cancelled=conn.execute(
+                "SELECT cancelled FROM live_macro_events WHERE event_id='BLS-PPI-2026-12-15'").fetchone()[0]
+        assert cancelled==1; assertions+=1
+        # Network outage must never invent a calendar event.
+        with tempfile.TemporaryDirectory() as failed_folder:
+            failed_db=Path(failed_folder)/'failed.db'
+            def failed_calendar(url,cap,timeout): raise OSError('offline')
+            failed=impact.live_macro_refresh(failed_db,start,fetch=failed_calendar)
+            assert failed['verified']==0; assertions+=1
+            assert 'Недоступен' in impact.live_macro_status(failed_db,start); assertions+=1
+
     # Free mode does not use a licensed source or invent direction.
     with tempfile.TemporaryDirectory() as tempdir:
         db=Path(tempdir)/'macro_free.db'

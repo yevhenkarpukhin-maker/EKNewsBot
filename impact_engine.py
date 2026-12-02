@@ -927,3 +927,357 @@ def free_next_macro(now=None, fetch=_history_fetch):
     lines.append("Первоисточник: https://www.bls.gov/schedule/")
     return "\n".join(lines)
 
+
+
+# --- v4.4 Free live macro event journal: BLS schedule + closed Binance candles ---
+# No order placement. All timestamps timezone-aware UTC, display Europe/Kyiv.
+LIVE_HORIZONS = (1, 5, 15, 30, 60)
+LIVE_STAGE_COLUMNS = {"pre": "prealert_sent", "15m": "report_15_sent",
+                      "60m": "report_60_sent"}
+
+
+def live_macro_init(conn):
+    conn.executescript("""CREATE TABLE IF NOT EXISTS live_macro_events (
+        event_id TEXT PRIMARY KEY, kind TEXT NOT NULL, scheduled_utc TEXT NOT NULL,
+        calendar_url TEXT NOT NULL, verified_utc TEXT NOT NULL,
+        cancelled INTEGER NOT NULL DEFAULT 0,
+        prealert_sent INTEGER NOT NULL DEFAULT 0,
+        report_15_sent INTEGER NOT NULL DEFAULT 0,
+        report_60_sent INTEGER NOT NULL DEFAULT 0,
+        last_price_attempt TEXT,
+        last_price_error TEXT
+    );
+    CREATE TABLE IF NOT EXISTS live_macro_prices (
+        event_id TEXT NOT NULL, minutes INTEGER NOT NULL,
+        baseline REAL NOT NULL, close REAL NOT NULL, change_pct REAL NOT NULL,
+        candle_open_utc TEXT NOT NULL, recorded_utc TEXT NOT NULL,
+        PRIMARY KEY(event_id,minutes)
+    );
+    CREATE TABLE IF NOT EXISTS live_macro_meta (
+        key TEXT PRIMARY KEY, value TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_live_macro_schedule
+      ON live_macro_events(scheduled_utc);
+    """)
+
+
+def _live_now(now):
+    now = now or dt.datetime.now(HISTORY_UTC)
+    if not isinstance(now, dt.datetime) or now.tzinfo is None:
+        raise ValueError("Live clock must include its UTC offset")
+    return now.astimezone(HISTORY_UTC)
+
+
+def _live_set(conn, key, value):
+    conn.execute(
+        "INSERT INTO live_macro_meta(key,value) VALUES(?,?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
+
+
+def live_macro_refresh(db_path, now=None, fetch=_history_fetch):
+    """Read official schedules. Never infer events from news aggregators."""
+    now = _live_now(now)
+    limit = now + dt.timedelta(days=65)
+    years = range(now.year, limit.year + 1)
+    fetched_years = {}
+    errors = []
+    for year in years:
+        try:
+            data = fetch(HISTORY_CALENDAR.format(year=year), 1_500_000, 14)
+            events = history_parse_calendar(data, year)
+            if not events:
+                raise ValueError("no recognized 08:30 BLS releases")
+            fetched_years[year] = events
+        except Exception:
+            errors.append(str(year))
+    with sqlite3.connect(db_path, timeout=30) as conn:
+        live_macro_init(conn)
+        if not fetched_years:
+            _live_set(conn, "calendar_error", "Недоступен официальный календарь BLS")
+            return {"verified": 0, "errors": errors}
+        known = 0
+        for year, events in fetched_years.items():
+            current_ids = {e[0] for e in events}
+            # Do not deliver a prealert for a release removed or rescheduled
+            # in a successfully downloaded official calendar year.
+            existing = conn.execute(
+                "SELECT event_id FROM live_macro_events WHERE scheduled_utc>? "
+                "AND substr(scheduled_utc,1,4)=?",
+                (now.isoformat(), str(year))).fetchall()
+            for (eid,) in existing:
+                if eid not in current_ids:
+                    conn.execute("UPDATE live_macro_events SET cancelled=1 WHERE event_id=?", (eid,))
+            for eid, kind, when, url in events:
+                if not now - dt.timedelta(hours=6) <= when <= limit:
+                    continue
+                conn.execute(
+                    "INSERT INTO live_macro_events "
+                    "(event_id,kind,scheduled_utc,calendar_url,verified_utc,cancelled) "
+                    "VALUES(?,?,?,?,?,0) ON CONFLICT(event_id) DO UPDATE SET "
+                    "kind=excluded.kind,scheduled_utc=excluded.scheduled_utc,"
+                    "calendar_url=excluded.calendar_url,verified_utc=excluded.verified_utc,"
+                    "cancelled=0",
+                    (eid, kind, when.isoformat(), url, now.isoformat()))
+                known += 1
+        _live_set(conn, "last_calendar_sync", now.isoformat())
+        _live_set(conn, "calendar_error", (
+            "Неполный календарь BLS: "+", ".join(errors) if errors else ""))
+    return {"verified": known, "errors": errors}
+
+
+def live_macro_klines(event_time, now=None, fetch=_history_fetch):
+    """Only *closed* Binance Spot 1m candles in the event's 62-minute window."""
+    now = _live_now(now)
+    event_time = _live_now(event_time)
+    m = int(event_time.timestamp()) // 60
+    query = urllib.parse.urlencode({
+        "symbol":"BTCUSDT", "interval":"1m", "startTime":str((m-2)*60000),
+        "endTime":str((m+61)*60000), "limit":"80"})
+    error = None
+    for host in ("https://data-api.binance.vision/api/v3/klines",
+                 "https://api.binance.com/api/v3/klines"):
+        try:
+            raw = fetch(host+"?"+query, 140_000, 13)
+            records = json.loads(raw.decode("utf-8"))
+            if not isinstance(records, list):
+                raise ValueError("invalid Binance response")
+            candles = _history_candles(records)
+            # Leave a five-second delay after a candle ends before trusting it.
+            closed_before_minute = int((now - dt.timedelta(seconds=5)).timestamp()) // 60
+            candles = {minute:bar for minute,bar in candles.items()
+                       if minute < closed_before_minute and m-2 <= minute <= m+60}
+            if m-1 not in candles:
+                raise ValueError("baseline minute missing")
+            return candles
+        except (OSError, ValueError, TypeError, UnicodeError) as exc:
+            error = exc
+    raise RuntimeError("Закрытые свечи Binance недоступны: "+str(error)[:90])
+
+
+def live_macro_collect(db_path, now=None, fetch=_history_fetch):
+    """Incremental 1/5/15/30/60m measurement, without in-progress candles."""
+    now = _live_now(now)
+    recorded = 0
+    attempts = 0
+    with sqlite3.connect(db_path, timeout=30) as conn:
+        live_macro_init(conn)
+        events = conn.execute(
+            "SELECT event_id,scheduled_utc,last_price_attempt "
+            "FROM live_macro_events WHERE cancelled=0 "
+            "AND scheduled_utc<=? AND scheduled_utc>=?",
+            ((now-dt.timedelta(minutes=1,seconds=5)).isoformat(),
+             (now-dt.timedelta(days=1)).isoformat())).fetchall()
+    for eid, stamp, last in events:
+        event_time = dt.datetime.fromisoformat(stamp)
+        due = [h for h in LIVE_HORIZONS
+               if now >= event_time + dt.timedelta(minutes=h,seconds=5)]
+        if not due:
+            continue
+        with sqlite3.connect(db_path, timeout=30) as conn:
+            present = {row[0] for row in conn.execute(
+                "SELECT minutes FROM live_macro_prices WHERE event_id=?", (eid,))}
+        missing = [h for h in due if h not in present]
+        if not missing:
+            continue
+        # Prevent repeated API calls during transient network problems.
+        if last and (now-dt.datetime.fromisoformat(last)).total_seconds() < 65:
+            continue
+        attempts += 1
+        try:
+            candles = live_macro_klines(event_time,now,fetch)
+            m = int(event_time.timestamp()) // 60
+            baseline = candles[m-1][3]
+            with sqlite3.connect(db_path,timeout=30) as conn:
+                for h in missing:
+                    candle = candles.get(m+h-1)
+                    if not candle:
+                        continue
+                    close = candle[3]
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO live_macro_prices "
+                        "(event_id,minutes,baseline,close,change_pct,candle_open_utc,recorded_utc) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (eid,h,baseline,close,(close/baseline-1)*100,
+                         dt.datetime.fromtimestamp((m+h-1)*60,HISTORY_UTC).isoformat(),
+                         now.isoformat()))
+                    recorded += int(cur.rowcount==1)
+                conn.execute(
+                    "UPDATE live_macro_events SET last_price_attempt=?,last_price_error=NULL "
+                    "WHERE event_id=?", (now.isoformat(),eid))
+        except Exception:
+            with sqlite3.connect(db_path,timeout=30) as conn:
+                conn.execute(
+                    "UPDATE live_macro_events SET last_price_attempt=?,"
+                    "last_price_error='Нет закрытых свечей Binance или временный сбой' "
+                    "WHERE event_id=?", (now.isoformat(),eid))
+    return {"new_prices":recorded,"api_calls":attempts}
+
+
+def live_macro_character(one, fifteen, threshold=.10):
+    """Price pattern labels only; NO causality and NO trade recommendation."""
+    if one is None or fifteen is None:
+        return "Недостаточно данных о закрытых свечах"
+    if abs(one) < threshold:
+        return "Нет выраженного первоначального импульса (1м)"
+    if abs(fifteen) < threshold:
+        return "Первоначальный импульс ослаб к 15-й минуте"
+    if one*fifteen < 0:
+        return "Смена направления между 1-й и 15-й минутами"
+    return "Направление на 15-й минуте совпало с первой минутой"
+
+
+def live_macro_historical(db_path, kind, before):
+    """Use only *earlier* calendar events (exclude current and future samples)."""
+    with sqlite3.connect(db_path,timeout=30) as conn:
+        history_init_db(conn)
+        rows = conn.execute(
+            "SELECT change_15,max_up_60,max_down_60 FROM historical_bls_study "
+            "WHERE kind=? AND scheduled_utc<? ORDER BY scheduled_utc",
+            (kind,before)).fetchall()
+    if not rows:
+        return "Сопоставимой истории ещё нет."
+    return ("История {} ({} прошлых релизов): медиана BTC за 15м {:+.2f}%; "
+            "|движение| ≥0,30%: {}/{}.").format(
+                kind,len(rows),statistics.median(r[0] for r in rows),
+                sum(abs(r[0])>=.30 for r in rows),len(rows))
+
+
+def live_macro_message(db_path, eid, stage):
+    """Formatted Russian updates, Kyiv timezone, prior-only historical context."""
+    if stage not in LIVE_STAGE_COLUMNS:
+        raise ValueError("invalid macro stage")
+    with sqlite3.connect(db_path,timeout=30) as conn:
+        live_macro_init(conn)
+        ev = conn.execute(
+            "SELECT kind,scheduled_utc,calendar_url,verified_utc FROM "
+            "live_macro_events WHERE event_id=? AND cancelled=0",(eid,)).fetchone()
+        price = dict(conn.execute(
+            "SELECT minutes,change_pct FROM live_macro_prices WHERE event_id=?",
+            (eid,)).fetchall())
+    if not ev:
+        raise ValueError("event not found or removed from official calendar")
+    kind, scheduled, url, verified = ev
+    when = dt.datetime.fromisoformat(scheduled)
+    local = when.astimezone(ZoneInfo("Europe/Kyiv")).strftime("%d.%m.%Y %H:%M")
+    historical = live_macro_historical(db_path, kind, scheduled)
+    if stage == "pre":
+        return (f"⏰ Через ~15 минут: {kind} США, {local} (Киев)\n"
+                f"Первоисточник: {url}\n"
+                f"{historical}\n"
+                "Это напоминание о плановом релизе, НЕ прогноз LONG/SHORT. "
+                "Повышенная волатильность возможна, но не гарантирована.")
+    metrics = [1,5,15] if stage == "15m" else [1,5,15,30,60]
+    readings = " | ".join(f"{h}м: {price[h]:+.2f}%" for h in metrics)
+    pattern = live_macro_character(price.get(1),price.get(15))
+    heading = "первые 15 минут" if stage=="15m" else "итог первого часа"
+    return (f"📊 BTC/USDT Spot — {kind}, {heading}\n"
+            f"Релиз: {local} (Киев)\n"
+            f"Изменение от последней закрытой свечи до релиза:\n{readings}\n"
+            f"Структура: {pattern}.\n"
+            f"{historical}\n"
+            "Источник котировок: Binance Spot 1m (закрытые свечи). "
+            "Связь с новостью и направление следующего движения не доказаны.")
+
+
+def live_macro_due(db_path, now=None):
+    """Messages considered only in a narrow window, never delayed next-day spam."""
+    now = _live_now(now)
+    due=[]
+    with sqlite3.connect(db_path,timeout=30) as conn:
+        live_macro_init(conn)
+        rows=conn.execute(
+            "SELECT event_id,scheduled_utc,verified_utc,prealert_sent,"
+            "report_15_sent,report_60_sent FROM live_macro_events "
+            "WHERE cancelled=0 AND scheduled_utc BETWEEN ? AND ? ORDER BY scheduled_utc",
+            ((now-dt.timedelta(hours=2)).isoformat(),
+             (now+dt.timedelta(minutes=16)).isoformat())).fetchall()
+        for eid,sched,verified,p,done15,done60 in rows:
+            rel=dt.datetime.fromisoformat(sched)
+            lag=(now-rel).total_seconds()
+            verified_at=dt.datetime.fromisoformat(verified)
+            # Prealert must be recent official calendar, must not be late.
+            if not p and -900<=lag<=-600 and (now-verified_at).total_seconds()<=86400:
+                due.append((eid,"pre"))
+            if not done15 and 915<=lag<=3600:
+                count=conn.execute(
+                    "SELECT COUNT(*) FROM live_macro_prices WHERE event_id=? "
+                    "AND minutes IN (1,5,15)",(eid,)).fetchone()[0]
+                if count==3:
+                    due.append((eid,"15m"))
+            if not done60 and 3615<=lag<=7200:
+                count=conn.execute(
+                    "SELECT COUNT(*) FROM live_macro_prices WHERE event_id=? "
+                    "AND minutes IN (1,5,15,30,60)",(eid,)).fetchone()[0]
+                if count==5:
+                    due.append((eid,"60m"))
+    return due
+
+
+def live_macro_ack(db_path, eid, stage):
+    col=LIVE_STAGE_COLUMNS.get(stage)
+    if col is None:
+        raise ValueError("invalid stage")
+    with sqlite3.connect(db_path,timeout=30) as conn:
+        conn.execute(f"UPDATE live_macro_events SET {col}=1 WHERE event_id=?",(eid,))
+
+
+def live_macro_status(db_path, now=None):
+    now=_live_now(now)
+    with sqlite3.connect(db_path,timeout=30) as conn:
+        live_macro_init(conn)
+        statuses=dict(conn.execute("SELECT key,value FROM live_macro_meta").fetchall())
+        future=conn.execute(
+            "SELECT event_id,kind,scheduled_utc,prealert_sent FROM live_macro_events "
+            "WHERE cancelled=0 AND scheduled_utc>=? "
+            "ORDER BY scheduled_utc LIMIT 6",(now.isoformat(),)).fetchall()
+        last=conn.execute(
+            "SELECT event_id,kind,scheduled_utc,prealert_sent,report_15_sent,report_60_sent,"
+            "last_price_error FROM live_macro_events WHERE cancelled=0 "
+            "AND scheduled_utc<? ORDER BY scheduled_utc DESC LIMIT 2",
+            (now.isoformat(),)).fetchall()
+    lines=["📅 Живой макрокалендарь BTC: BLS + Binance (бесплатно)"]
+    sync=statuses.get("last_calendar_sync")
+    if sync:
+        lines.append("Последняя проверка BLS: "+dt.datetime.fromisoformat(sync)
+            .astimezone(ZoneInfo("Europe/Kyiv")).strftime("%d.%m.%Y %H:%M"))
+    else:
+        lines.append("Официальное расписание ещё не загружено.")
+    if statuses.get("calendar_error"):
+        lines.append("BLS: "+statuses["calendar_error"])
+    for eid,kind,scheduled,pre in future:
+        local=dt.datetime.fromisoformat(scheduled).astimezone(
+            ZoneInfo("Europe/Kyiv")).strftime("%d.%m.%Y %H:%M")
+        lines.append(f"{local} — {kind}; предупреждение: {'отправлено' if pre else 'ожидается'}")
+    for eid,kind,scheduled,pre,a,b,error in last:
+        lines.append(f"Прошедший {kind}: 15м {'✓' if a else '—'}, "
+                     f"60м {'✓' if b else '—'}" +
+                     ("; ошибка цен: "+error if error else ""))
+    if not future and not last:
+        lines.append("Нет событий в сохранённом календаре. Проверка BLS при работающем боте.")
+    lines.append("Отчёт по последнему релизу: /macroresult")
+    return "\n".join(lines)[:3800]
+
+
+def live_macro_latest(db_path, now=None):
+    now=_live_now(now)
+    with sqlite3.connect(db_path,timeout=30) as conn:
+        live_macro_init(conn)
+        ev=conn.execute(
+            "SELECT event_id,kind,scheduled_utc FROM live_macro_events "
+            "WHERE cancelled=0 AND scheduled_utc<=? "
+            "ORDER BY scheduled_utc DESC LIMIT 1",(now.isoformat(),)).fetchone()
+        if not ev:
+            return "Релизов в локальном живом журнале ещё нет."
+        eid,kind,sched=ev
+        prices=dict(conn.execute(
+            "SELECT minutes,change_pct FROM live_macro_prices WHERE event_id=?",
+            (eid,)).fetchall())
+    local=dt.datetime.fromisoformat(sched).astimezone(
+        ZoneInfo("Europe/Kyiv")).strftime("%d.%m.%Y %H:%M")
+    values=" | ".join(f"{h}м: {prices[h]:+.2f}%" if h in prices else f"{h}м: ещё нет"
+                    for h in LIVE_HORIZONS)
+    pattern=live_macro_character(prices.get(1),prices.get(15))
+    return (f"📈 {kind} — {local} (Киев)\nBTCUSDT Spot: {values}\n"
+            f"Первый импульс и 15м: {pattern}.\n"
+            "Данные Binance 1m, наблюдение — не торговый сигнал.")
+

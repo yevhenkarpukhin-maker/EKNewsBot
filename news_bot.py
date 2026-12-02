@@ -39,7 +39,7 @@ try:
 except ZoneInfoNotFoundError:
     # Older system timezone databases retain the historical spelling.
     KYIV = ZoneInfo("Europe/Kiev")
-USER_AGENT = "MarketNewsRadar/4.3.1 (+personal RSS reader; respects robots and usage terms)"
+USER_AGENT = "MarketNewsRadar/4.4.0 (+personal RSS reader; respects robots and usage terms)"
 LOG = logging.getLogger("market-news")
 
 
@@ -289,6 +289,7 @@ def init_db():
         impact.history_init_db(conn)
         macro.init_db(conn)
         impact.te_init_db(conn)
+        impact.live_macro_init(conn)
         # A v1 SQLite file is retained; add only missing columns.
         columns = {row[1] for row in conn.execute("PRAGMA table_info(feed_state)")}
         if "next_check" not in columns:
@@ -945,7 +946,8 @@ def status_text():
             f"Обновления: {update_repo if update_repo else 'источник GitHub пока не подключён'}\n"
             f"Перевод: {os.getenv('TRANSLATION_MODE', 'mymemory')} (только заголовки)\n"
             f"BTC: {btc_health}\n"
-            f"Бесплатная статистика: /macrofree; календарь релизов: /nextmacro\n"
+            f"Бесплатная статистика: /macrofree; календарь: /nextmacro\n"
+            f"Живые макрособытия: /macroevents; последний отчёт: /macroresult\n"
             + ("Ленты с ошибками: " + ", ".join(x[0] for x in errors) if errors else ""))
 
 
@@ -1027,6 +1029,67 @@ def macrolive_text():
 
 
 
+
+
+_LIVE_MACRO_THREAD = None
+_LIVE_MACRO_LOCK = threading.Lock()
+
+def start_live_macro_cycle(refresh=False):
+    """Schedule checks, price collection and delivery without blocking polling."""
+    global _LIVE_MACRO_THREAD
+    with _LIVE_MACRO_LOCK:
+        if _LIVE_MACRO_THREAD and _LIVE_MACRO_THREAD.is_alive():
+            return False
+        def run():
+            try:
+                if refresh:
+                    result = impact.live_macro_refresh(DB_PATH)
+                    if result["errors"]:
+                        LOG.warning("BLS: не удалось получить календарь за годы %s",
+                                    ", ".join(result["errors"]))
+                # Send calendar reminders before possibly slow Binance requests.
+                _send_live_macro_due(("pre",))
+                impact.live_macro_collect(DB_PATH)
+                _send_live_macro_due(("15m","60m"))
+                set_meta("last_live_macro_check", iso(now_utc()))
+                set_meta("live_macro_check_error", "")
+            except Exception:
+                # Raw Telegram HTTP errors can contain the BOT_TOKEN in URLs.
+                set_meta("live_macro_check_error", "Сбой макроцикла. Проверить /macroevents")
+                LOG.warning("Временная ошибка макрокалендаря BLS/Binance")
+        _LIVE_MACRO_THREAD = threading.Thread(
+            target=run, name="live-bls-btc", daemon=True)
+        _LIVE_MACRO_THREAD.start()
+    return True
+
+
+def _send_live_macro_due(stages):
+    if get_meta("paused","0") == "1":
+        return
+    chat=paired_chat()
+    if not chat:
+        return
+    for event_id,stage in impact.live_macro_due(DB_PATH):
+        if stage not in stages:
+            continue
+        try:
+            content=impact.live_macro_message(DB_PATH,event_id,stage)
+            response=send_message(chat,content)
+            if response.get("ok") is True:
+                impact.live_macro_ack(DB_PATH,event_id,stage)
+        except Exception:
+            # No acknowledgment on failure; retry within scheduled window.
+            LOG.warning("Отправка макроотчёта не выполнена (детали скрыты)")
+
+
+def macroevents_text():
+    return impact.live_macro_status(DB_PATH)
+
+
+def macroresult_text():
+    return impact.live_macro_latest(DB_PATH)
+
+
 def macrofree_text():
     return impact.free_macro_summary(DB_PATH)
 
@@ -1078,7 +1141,7 @@ def handle_message(message):
         txt = ("Команды: /status — состояние; /recent — последние события; "
                "/trace НОМЕР — источники; /btc НОМЕР — изменение BTC; "
                "/forecast НОМЕР — сценарий и исторические аналоги; /signal НОМЕР — строгий фильтр LONG/SHORT; /stats — проверка сценариев; "
-               "/sources — ленты; /feederrors — ошибки лент; /history — исследование BTC; /macrofree — бесплатная статистика BTC; /nextmacro — будущие CPI/NFP/PPI; /macro — факт против консенсуса; /importmacro — импорт локальных данных; /backfill — дозагрузить историю; /test — тест; /pause — пауза; /resume — возобновить; "
+               "/sources — ленты; /feederrors — ошибки лент; /history — исследование BTC; /macrofree — бесплатная статистика BTC; /nextmacro — будущие CPI/NFP/PPI; /macroevents — живой календарь; /macroresult — отчёт свечей; /macro — факт против консенсуса; /importmacro — импорт локальных данных; /backfill — дозагрузить историю; /test — тест; /pause — пауза; /resume — возобновить; "
                "/setrepo ВЛАДЕЛЕЦ/РЕПО — задать источник обновлений; /checkupdate — проверить; "
                "/update — установить проверенный выпуск и перезапустить. "
                "Все даты и время — Киев. Это мониторинг, не торговые сигналы.")
@@ -1124,6 +1187,10 @@ def handle_message(message):
         txt = macrofree_text()
     elif command == "/nextmacro":
         txt = nextmacro_text()
+    elif command == "/macroevents":
+        txt = macroevents_text()
+    elif command == "/macroresult":
+        txt = macroresult_text()
     elif command == "/macrolive":
         txt = macrolive_text()
     elif command == "/tesync":
@@ -1224,12 +1291,22 @@ def main():
         print("\nПРИВЯЗКА TELEGRAM: откройте своего бота и отправьте /start " + get_pairing_code() + "\nНе передавайте этот код другим.\n")
     print("Bot monitoring started. Для остановки нажмите Ctrl+C.\n")
     start_research_backfill()
+    next_live_check = 0
+    next_live_refresh = 0
     next_te_poll = 0
     offset = int(get_meta("tg_offset", "0"))
     next_poll = 0
     next_btc_poll = time.monotonic() + 20
     try:
         while True:
+            if time.monotonic() >= next_live_check:
+                refresh = time.monotonic() >= next_live_refresh
+                if start_live_macro_cycle(refresh=refresh):
+                    next_live_check = time.monotonic() + 25
+                    if refresh:
+                        next_live_refresh = time.monotonic() + 4*3600
+                else:
+                    next_live_check = time.monotonic() + 5
             if time.monotonic() >= next_te_poll:
                 start_te_poll()
                 next_te_poll = time.monotonic() + 1800  # 30min

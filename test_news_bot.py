@@ -121,6 +121,7 @@ def main():
         gate=n.strict_signal(target_id)
         assert gate['allowed'] and gate['side']=='LONG' and gate['n']==25; assertions += 1
         assert 'LONG' in n.strict_signal_message(target_id, gate); assertions += 1
+        assert '\n' in n.strict_signal_message(target_id, gate) and r'\n' not in n.strict_signal_message(target_id, gate); assertions += 1
         # Same category, no measured analogs -> abstain rather than guessing.
         assert not n.strict_signal(1)['allowed']; assertions += 1
         assert 'Исторический пример (2025-04-09)' in testf['text']; assertions += 1

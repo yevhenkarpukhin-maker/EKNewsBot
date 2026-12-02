@@ -37,7 +37,7 @@ try:
 except ZoneInfoNotFoundError:
     # Older system timezone databases retain the historical spelling.
     KYIV = ZoneInfo("Europe/Kiev")
-USER_AGENT = "MarketNewsRadar/4.0.2 (+personal RSS reader; respects robots and usage terms)"
+USER_AGENT = "MarketNewsRadar/4.0.3 (+personal RSS reader; respects robots and usage terms)"
 LOG = logging.getLogger("market-news")
 
 
@@ -623,18 +623,18 @@ def strict_signal_message(story_id, signal):
     translated = translate_headline(title)
     esc = lambda value: html.escape(str(value), quote=True)
     relevant_share = signal['share'] if signal['side'] == 'LONG' else 1 - signal['share']
-    return (f"📌 РЫНОЧНОЕ СОБЫТИЕ | BTC/USDT\\n"
-            f"<b>Исторический уклон: {signal['side']}</b> (не команда открывать позицию)\\n\\n"
-            f"<b>{esc(translated or title)}</b>\\n"
-            + (f"Оригинал: {esc(title)}\\n" if translated and translated != title else '')
-            + f"Источник: {esc(source)}\\n"
-            + f"Опубликовано в RSS: {esc(kyiv_time(published))}\\n"
-            + f"Обнаружено: {esc(kyiv_time(detected))}\\n"
-            + f"Прошлые аналоги: {signal['n']} разных дней / официальные релизы / BTC 15 минут\\n"
-            + f"Доля исторических исходов в сторону {signal['side']}: {relevant_share*100:.0f}%\\n"
-            + f"Медианное изменение BTC: {signal['median']:+.2f}%\\n"
-            + f"Контекст: {esc(signal['reason'])}\\n"
-            + f"№{story_id} | <a href=\\\"{esc(link)}\\\">Первоисточник</a>\\n"
+    return (f"📌 РЫНОЧНОЕ СОБЫТИЕ | BTC/USDT\n"
+            f"<b>Исторический уклон: {signal['side']}</b> (не команда открывать позицию)\n\n"
+            f"<b>{esc(translated or title)}</b>\n"
+            + (f"Оригинал: {esc(title)}\n" if translated and translated != title else '')
+            + f"Источник: {esc(source)}\n"
+            + f"Опубликовано в RSS: {esc(kyiv_time(published))}\n"
+            + f"Обнаружено: {esc(kyiv_time(detected))}\n"
+            + f"Прошлые аналоги: {signal['n']} разных дней / официальные релизы / BTC 15 минут\n"
+            + f"Доля исторических исходов в сторону {signal['side']}: {relevant_share*100:.0f}%\n"
+            + f"Медианное изменение BTC: {signal['median']:+.2f}%\n"
+            + f"Контекст: {esc(signal['reason'])}\n"
+            + f"№{story_id} | <a href=\"{esc(link)}\">Первоисточник</a>\n"
             + "⚠️ Прошлая реакция от обнаружения RSS не гарантирует движения сейчас; причинность и точность прогноза не доказаны.")
 
 
@@ -649,7 +649,7 @@ def signal_text(story_id=None):
     if verdict['allowed']:
         return ('Событие №' + str(story_id) + ': исторический уклон ' + verdict['side'] +
                 f". Аналогов: {verdict['n']}; медиана 15 мин: {verdict['median']:+.2f}%." +
-                '\\nЭто исследовательская оценка, не торговый сигнал.')
+                '\nЭто исследовательская оценка, не торговый сигнал.')
     return f"Событие №{story_id}: без сигнала. {verdict['reason']}" + (
         f" Аналогов: {verdict['n']}." if 'n' in verdict else '')
 

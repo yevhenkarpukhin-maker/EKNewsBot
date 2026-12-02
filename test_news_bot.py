@@ -34,6 +34,7 @@ def main():
     assert n.classify('How to prepare for the next Fed meeting', '', 'Google News: ставки и инфляция')[1] <= 2; assertions += 1
     # Actual new tariff action must still get high priority.
     assert n.classify('US imposes new 100% tariffs on imports', '', 'Google News: геополитика')[1] >= 4; assertions += 1
+    assert n.impact.scenario('Iran warns it may launch missile attack').direction == 'neutral'; assertions += 1
 
     # Kyiv winter +2 hours / summer +3 hours; also correct across Kyiv DST switch.
     assert n.kyiv_time('2026-12-02T13:00:00+00:00') == '02.12.2026 15:00:00 (Киев)'; assertions += 1
@@ -117,6 +118,11 @@ def main():
                          (cur.lastrowid,15,100000,95000,-5,n.iso(later+dt.timedelta(minutes=15))))
         testf=n.compute_forecast(target_id)
         assert testf['n']==25 and testf['observed']=='up'; assertions += 1
+        gate=n.strict_signal(target_id)
+        assert gate['allowed'] and gate['side']=='LONG' and gate['n']==25; assertions += 1
+        assert 'LONG' in n.strict_signal_message(target_id, gate); assertions += 1
+        # Same category, no measured analogs -> abstain rather than guessing.
+        assert not n.strict_signal(1)['allowed']; assertions += 1
         assert 'Исторический пример (2025-04-09)' in testf['text']; assertions += 1
         snapshot=n.frozen_forecast(target_id)
         assert snapshot == n.frozen_forecast(target_id); assertions += 1

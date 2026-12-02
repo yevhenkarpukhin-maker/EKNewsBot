@@ -37,7 +37,7 @@ try:
 except ZoneInfoNotFoundError:
     # Older system timezone databases retain the historical spelling.
     KYIV = ZoneInfo("Europe/Kiev")
-USER_AGENT = "MarketNewsRadar/4.0 (+personal RSS reader; respects robots and usage terms)"
+USER_AGENT = "MarketNewsRadar/4.0.2 (+personal RSS reader; respects robots and usage terms)"
 LOG = logging.getLogger("market-news")
 
 
@@ -404,15 +404,23 @@ def _prior_analogs(conn, target_story, horizon=15):
     except (ValueError, TypeError):
         return []
     rows = conn.execute(
-        "SELECT s.id,s.title,r.change_pct,s.first_seen FROM btc_reactions r "
+        "SELECT s.id,s.title,r.change_pct,s.first_seen,s.published FROM btc_reactions r "
         "JOIN stories s ON s.id=r.story_id "
-        "WHERE s.topic=? AND s.id<>? AND r.minutes=? AND s.first_seen<? "
+        "WHERE s.topic=? AND s.source_kind='primary' AND s.id<>? AND r.minutes=? AND s.first_seen<? "
         "ORDER BY s.first_seen DESC LIMIT 2000",
         (topic, sid, horizon, cutoff),
     ).fetchall()
     result = []
     seen_days = set()
-    for prev_id, prev_title, change, prev_seen in rows:
+    for prev_id, prev_title, change, prev_seen, prev_published in rows:
+        if not prev_published:
+            continue
+        try:
+            delay = (dt.datetime.fromisoformat(prev_seen) - dt.datetime.fromisoformat(prev_published)).total_seconds()
+            if not -120 <= delay <= 600:
+                continue
+        except (ValueError, TypeError):
+            continue
         prev = impact.scenario(prev_title)
         day = prev_seen[:10]
         # Repeated articles / closely spaced news on the same day are highly correlated.
@@ -555,6 +563,97 @@ def forecast_stats_text():
             + (f'Совпадений с движением ≥0,1%: {hit}/{sample} ({hit/sample*100:.0f}%).\n' if sample else '')
             + 'Это ретроспективный счётчик, не винрейт торговой стратегии и не вероятность будущего движения.')
 
+
+# Strict market alert mode: only facts from official RSS with a measured,
+# sufficiently numerous and directionally consistent historical sample.
+# Other news remains in the database and is measured, but is not pushed.
+def strict_signal(story_id):
+    row = _story_for_forecast(story_id)
+    if not row:
+        return {'allowed': False, 'reason': 'Событие не найдено.'}
+    sid, topic, title, first_seen, source, kind, published = row
+    with sqlite3.connect(DB_PATH) as conn:
+        priority_row = conn.execute('SELECT priority FROM stories WHERE id=?', (sid,)).fetchone()
+    if not priority_row or priority_row[0] < 4:
+        return {'allowed': False, 'reason': 'Приоритет ниже 4 (нет подтверждённого сильного катализатора).'}
+    guess = impact.scenario(title)
+    if guess.direction == 'neutral' or guess.uncertain or guess.tag in ('unclassified', 'commentary', 'crypto_wallet_transfer'):
+        return {'allowed': False, 'reason': 'Нет однозначного подтверждённого события или направления по типу новости.'}
+    if kind != 'primary':
+        return {'allowed': False, 'reason': 'Источник не официальный. Ожидается первичная публикация.'}
+    if not published:
+        return {'allowed': False, 'reason': 'Нет даты публикации в RSS.'}
+    try:
+        lag = (dt.datetime.fromisoformat(first_seen) - dt.datetime.fromisoformat(published)).total_seconds()
+        max_lag = max(1, int(os.getenv('STRICT_MAX_RSS_LAG_MIN', '10'))) * 60
+        if lag < -120 or lag > max_lag:
+            return {'allowed': False, 'reason': 'Новость опоздала по RSS: импульс мог уже произойти.'}
+    except (ValueError, TypeError):
+        return {'allowed': False, 'reason': 'Некорректная дата RSS.'}
+
+    with sqlite3.connect(DB_PATH) as conn:
+        returns = _prior_analogs(conn, row, 15)
+    # 20 observations are a minimum exploratory threshold, not proof of causality.
+    minimum = max(20, int(os.getenv('STRICT_MIN_SAMPLES', '20')))
+    observed = impact.evaluate(returns, minimum=minimum, material_threshold=0.10)
+    if observed['n'] < minimum or observed['direction'] == 'neutral':
+        return {'allowed': False, 'reason': 'Недостаточно независимых аналогов с устойчивой реакцией BTC за 15 мин.', 'n': observed['n']}
+    if observed['direction'] != guess.direction:
+        return {'allowed': False, 'reason': 'Направление прошлых замеров расходится со смыслом новости.', 'n': observed['n']}
+    min_median = max(0.1, float(os.getenv('STRICT_MIN_MEDIAN_PCT', '0.20')))
+    if abs(observed['median']) < min_median:
+        return {'allowed': False, 'reason': 'Медианное движение исторических аналогов слишком мало.', 'n': observed['n']}
+    return {
+        'allowed': True,
+        'side': 'LONG' if observed['direction'] == 'up' else 'SHORT',
+        'n': observed['n'],
+        'median': observed['median'],
+        'share': observed['positive_share'],
+        'tag': guess.tag,
+        'reason': guess.explanation,
+    }
+
+
+def strict_signal_message(story_id, signal):
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute('SELECT title,source,published,first_seen,link FROM stories WHERE id=?', (story_id,)).fetchone()
+    if not row:
+        return 'Новость не найдена.'
+    title, source, published, detected, link = row
+    translated = translate_headline(title)
+    esc = lambda value: html.escape(str(value), quote=True)
+    relevant_share = signal['share'] if signal['side'] == 'LONG' else 1 - signal['share']
+    return (f"📌 РЫНОЧНОЕ СОБЫТИЕ | BTC/USDT\\n"
+            f"<b>Исторический уклон: {signal['side']}</b> (не команда открывать позицию)\\n\\n"
+            f"<b>{esc(translated or title)}</b>\\n"
+            + (f"Оригинал: {esc(title)}\\n" if translated and translated != title else '')
+            + f"Источник: {esc(source)}\\n"
+            + f"Опубликовано в RSS: {esc(kyiv_time(published))}\\n"
+            + f"Обнаружено: {esc(kyiv_time(detected))}\\n"
+            + f"Прошлые аналоги: {signal['n']} разных дней / официальные релизы / BTC 15 минут\\n"
+            + f"Доля исторических исходов в сторону {signal['side']}: {relevant_share*100:.0f}%\\n"
+            + f"Медианное изменение BTC: {signal['median']:+.2f}%\\n"
+            + f"Контекст: {esc(signal['reason'])}\\n"
+            + f"№{story_id} | <a href=\\\"{esc(link)}\\\">Первоисточник</a>\\n"
+            + "⚠️ Прошлая реакция от обнаружения RSS не гарантирует движения сейчас; причинность и точность прогноза не доказаны.")
+
+
+def signal_text(story_id=None):
+    if story_id is None:
+        with sqlite3.connect(DB_PATH) as conn:
+            item = conn.execute('SELECT id FROM stories ORDER BY id DESC LIMIT 1').fetchone()
+        if not item:
+            return 'Событий ещё нет.'
+        story_id = item[0]
+    verdict = strict_signal(story_id)
+    if verdict['allowed']:
+        return ('Событие №' + str(story_id) + ': исторический уклон ' + verdict['side'] +
+                f". Аналогов: {verdict['n']}; медиана 15 мин: {verdict['median']:+.2f}%." +
+                '\\nЭто исследовательская оценка, не торговый сигнал.')
+    return f"Событие №{story_id}: без сигнала. {verdict['reason']}" + (
+        f" Аналогов: {verdict['n']}." if 'n' in verdict else '')
+
+
 def news_message(story_id):
     with sqlite3.connect(DB_PATH) as conn:
         row = conn.execute("SELECT topic,title,source,source_kind,first_seen,published,link,priority "
@@ -642,8 +741,12 @@ def record(entry, source, kind, min_score, bootstrap=False):
         except (ValueError, TypeError):
             pass
     if is_new and not bootstrap and not stale_aggregator and priority >= min_score and get_meta("paused", "0") != "1" and paired_chat():
+        verdict = strict_signal(cluster)
+        if not verdict['allowed']:
+            LOG.info("Пропуск рыночного уведомления №%s: %s", cluster, verdict['reason'])
+            return 0
         try:
-            send_message(paired_chat(), news_message(cluster), html_format=True)
+            send_message(paired_chat(), strict_signal_message(cluster, verdict), html_format=True)
             with sqlite3.connect(DB_PATH) as conn:
                 conn.execute("UPDATE stories SET alerted=1 WHERE id=?", (cluster,))
             return 1
@@ -741,7 +844,7 @@ def update_btc_reactions():
     if os.getenv("BTC_TRACKING", "1").strip() != "1":
         return
     with sqlite3.connect(DB_PATH) as conn:
-        rows = conn.execute("SELECT id,first_seen FROM stories WHERE priority>=4 AND alerted=1 "
+        rows = conn.execute("SELECT id,first_seen FROM stories WHERE priority>=4 "
                             "AND first_seen>=? ORDER BY id DESC LIMIT 100",
                             (iso(now_utc() - dt.timedelta(hours=2, minutes=10)),)).fetchall()
     if not rows:
@@ -827,6 +930,7 @@ def status_text():
     btc_health = ("доступен, проверен " + kyiv_time(btc_last)) if btc_last else                  ("временно недоступен: " + get_meta("btc_error")) if get_meta("btc_error") else "нет замеров"
     update_repo = get_meta('update_repo', os.getenv('UPDATE_REPO', ''))
     return ("EK News Bot v" + updater.read_version() + "\n"
+            "Рассылка: только статистически подкреплённые направления LONG/SHORT; остальные новости сохраняются без уведомлений.\n"
             f"Подключённых лент: {len(FEEDS)} | без текущей ошибки: {fresh}\n"
             f"Найденных групп новостей: {total}\n"
             f"Мониторинг: {'ПАУЗА' if get_meta('paused') == '1' else 'ВКЛ'}\n"
@@ -858,7 +962,7 @@ def handle_message(message):
     if command in ("/start", "/help"):
         txt = ("Команды: /status — состояние; /recent — последние события; "
                "/trace НОМЕР — источники; /btc НОМЕР — изменение BTC; "
-               "/forecast НОМЕР — сценарий и исторические аналоги; /stats — проверка сценариев; "
+               "/forecast НОМЕР — сценарий и исторические аналоги; /signal НОМЕР — строгий фильтр LONG/SHORT; /stats — проверка сценариев; "
                "/sources — ленты; /test — тест; /pause — пауза; /resume — возобновить; "
                "/setrepo ВЛАДЕЛЕЦ/РЕПО — задать источник обновлений; /checkupdate — проверить; "
                "/update — установить проверенный выпуск и перезапустить. "
@@ -887,6 +991,12 @@ def handle_message(message):
         txt = forecast_text(story_id)
     elif command == "/stats":
         txt = forecast_stats_text()
+    elif command == "/signal":
+        try:
+            story_id = int(args[0].strip()) if args else None
+        except ValueError:
+            story_id = None
+        txt = signal_text(story_id)
     elif command == "/sources":
         txt = "Источники:\n" + "\n".join(f"• {name} [{kind}]" for name,_,kind in FEEDS)
     elif command == "/pause":

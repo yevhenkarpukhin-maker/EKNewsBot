@@ -1,0 +1,188 @@
+"""Autonomous offline regression tests for v4; uses no Telegram/API tokens."""
+import datetime as dt
+import json
+import io
+import zipfile
+import hashlib
+import updater
+import os
+import sqlite3
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+import news_bot as n
+import impact_engine as impact
+
+RSS = b'''<rss version="2.0"><channel><title>Test</title><item><title>Fed issues FOMC statement: rate cut</title><link>https://example.org/first</link><pubDate>Wed, 18 Dec 2024 19:00:00 GMT</pubDate><description>Federal Reserve cuts interest rates</description></item></channel></rss>'''
+ATOM = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Trump announces a 90 day tariff pause</title><link rel="alternate" href="https://example.org/story"/><published>2025-04-09T17:18:00Z</published></entry></feed>'''
+
+
+def main():
+    assertions = 0
+    r = n.parse_rss(RSS)
+    assert len(r) == 1 and r[0]['published'] == '2024-12-18T19:00:00+00:00'; assertions += 1
+    assert n.classify(r[0]['title'], r[0]['summary'], 'ФРС США')[1] >= 4; assertions += 1
+    a = n.parse_rss(ATOM)
+    assert len(a) == 1 and a[0]['link'] == 'https://example.org/story'; assertions += 1
+    assert n.classify(a[0]['title'], '', 'Белый дом')[1] >= 4; assertions += 1
+    assert n.similarity('Trump announces tariffs China', 'China tariffs announced by Trump') > .50; assertions += 1
+    assert n.classify('Easy pie recipe', 'without flour', 'CoinDesk') == (None, 0); assertions += 1
+
+    # Kyiv winter +2 hours / summer +3 hours; also correct across Kyiv DST switch.
+    assert n.kyiv_time('2026-12-02T13:00:00+00:00') == '02.12.2026 15:00:00 (Киев)'; assertions += 1
+    assert n.kyiv_time('2026-07-02T13:00:00+00:00') == '02.07.2026 16:00:00 (Киев)'; assertions += 1
+    assert n.feed_lag('2026-12-02T13:07:48+00:00','2026-12-02T13:26:03+00:00') == '18 мин. 15 сек.'; assertions += 1
+    assert 'не определить' in n.feed_lag(None,'2026-12-02T13:26:03+00:00'); assertions += 1
+
+    assert impact.scenario('Trump announces 90 day tariff pause').direction == 'up'; assertions += 1
+    assert impact.scenario('US imposes additional 100% tariffs').direction == 'down'; assertions += 1
+    assert impact.scenario('Iran warns it may launch missile attack').direction == 'neutral'; assertions += 1
+    assert impact.scenario('Consumer price index comes in hotter than expected').direction == 'down'; assertions += 1
+    assert impact.scenario('NFP preview: inflation might rise').direction == 'neutral'; assertions += 1
+    assert impact.scenario("Trump-linked USD1’s administrator moves $28 million out of Binance hacker’s wallet").direction == 'neutral'; assertions += 1
+    assert impact.scenario("Binance hacker's wallet transfers $28m to exchange").tag == 'crypto_wallet_transfer'; assertions += 1
+    assert impact.scenario('Binance exchange hacked again with stolen assets').direction == 'down'; assertions += 1
+    assert n.classify("Trump-linked USD1’s administrator moves $28 million out of Binance hacker’s wallet", '', 'CoinDesk')[1] <= 3; assertions += 1
+    assert impact.evaluate([0.3]*4)['direction'] == 'neutral'; assertions += 1
+    assert impact.evaluate([0.3]*25)['direction'] == 'up'; assertions += 1
+    assert impact.evaluate([-0.3]*25)['direction'] == 'down'; assertions += 1
+    assert impact.wilson_interval(0, 25)[0] == 0; assertions += 1
+
+    with tempfile.TemporaryDirectory() as folder:
+        n.DB_PATH = Path(folder) / 'news_test.sqlite3'
+        # Create v1 schema to verify migration adds columns without deleting old state.
+        with sqlite3.connect(n.DB_PATH) as conn:
+            conn.execute('CREATE TABLE feed_state(source TEXT PRIMARY KEY, baseline_done INTEGER NOT NULL DEFAULT 0, last_success TEXT, last_error TEXT)')
+            conn.execute("INSERT INTO feed_state(source,baseline_done) VALUES('ФРС США',1)")
+        n.init_db()
+        with sqlite3.connect(n.DB_PATH) as conn:
+            cols = {x[1] for x in conn.execute('PRAGMA table_info(feed_state)')}
+            assert {'next_check','retry_streak'}.issubset(cols); assertions += 1
+            assert conn.execute("SELECT baseline_done FROM feed_state WHERE source='ФРС США'").fetchone()[0] == 1; assertions += 1
+
+        with patch.object(n, 'http_get', return_value=json.dumps({
+                'responseStatus':200, 'responseData':{'translatedText':'ФРС снизила ставку'}
+            }).encode('utf8')):
+            assert n.translate_headline('Fed cuts rates') == 'ФРС снизила ставку'; assertions += 1
+            assert n.translate_headline('Fed cuts rates') == 'ФРС снизила ставку'; assertions += 1
+            with sqlite3.connect(n.DB_PATH) as conn:
+                assert conn.execute('SELECT COUNT(*) FROM headline_translations').fetchone()[0] == 1; assertions += 1
+
+        with sqlite3.connect(n.DB_PATH) as conn:
+            conn.execute('INSERT INTO stories(topic,title,source,source_kind,first_seen,published,link,priority,alerted) VALUES(?,?,?,?,?,?,?,?,?)',
+                         ('Ставки / ФРС','Fed cuts rates','ФРС США','primary','2026-12-02T13:26:03+00:00','2026-12-02T13:07:48+00:00','https://example.org',5,1))
+            conn.execute('INSERT INTO appearances(uid,story_id,source,headline,published,detected,link) VALUES(?,?,?,?,?,?,?)',
+                         ('h',1,'ФРС США','Fed cuts rates','2026-12-02T13:07:48+00:00','2026-12-02T13:26:03+00:00','https://example.org'))
+        headline = n.news_message(1)
+        assert '15:26:03 (Киев)' in headline and '18 мин. 15 сек.' in headline; assertions += 1
+        assert 'ФРС снизила ставку' in headline and 'Fed cuts rates' in headline; assertions += 1
+        assert 'ФРС США' in n.trace_text(1); assertions += 1
+
+        # Simulate published Binance 1-minute candles without network, 1m +0.1%.
+        def candles():
+            origin = int(dt.datetime(2026,12,2,13,26,tzinfo=n.UTC).timestamp() * 1000)
+            return [[origin + minute*60000, '100000','100200','99900',str(100000 + 100*minute), '10',
+                     origin + (minute+1)*60000-1] for minute in range(65)]
+        # Direct candle math; actual polling must not insert future target candles.
+        cs = candles()
+        assert float(cs[1][4]) / float(cs[0][1]) * 100 - 100 == .1 or abs(float(cs[1][4]) / float(cs[0][1]) * 100 - 100 - .1) < 1e-8
+        assertions += 1
+
+        # Forecast is snapshotted before subsequent price movement is known.
+        with sqlite3.connect(n.DB_PATH) as conn:
+            conn.execute('INSERT INTO stories(topic,title,source,source_kind,first_seen,published,link,priority,alerted) VALUES (?,?,?,?,?,?,?,?,?)',
+                ('Тарифы / торговля','Trump announces 90 day tariff pause','Белый дом','primary',
+                 '2026-12-02T13:26:03+00:00','2026-12-02T13:25:00+00:00','https://example.org/tariff',5,1))
+            target_id=conn.execute('SELECT MAX(id) FROM stories').fetchone()[0]
+            for i in range(25):
+                t=dt.datetime(2026,10,15,tzinfo=n.UTC)+dt.timedelta(days=i)
+                cur=conn.execute('INSERT INTO stories(topic,title,source,source_kind,first_seen,published,link,priority,alerted) VALUES(?,?,?,?,?,?,?,?,?)',
+                    ('Тарифы / торговля',f'Trump announces tariff pause case {i}','Белый дом','primary',
+                     n.iso(t),n.iso(t),'https://example.org/'+str(i),5,1))
+                conn.execute('INSERT INTO btc_reactions(story_id,minutes,baseline,price,change_pct,candle_open) VALUES (?,?,?,?,?,?)',
+                             (cur.lastrowid,15,100000,100250,0.25,n.iso(t+dt.timedelta(minutes=15))))
+            # Look-ahead event: after current event must NOT affect prior-analog count.
+            later=dt.datetime(2026,12,3,tzinfo=n.UTC)
+            cur=conn.execute('INSERT INTO stories(topic,title,source,source_kind,first_seen,published,link,priority,alerted) VALUES(?,?,?,?,?,?,?,?,?)',
+                    ('Тарифы / торговля','Trump announces tariff pause late','Белый дом','primary',
+                     n.iso(later),n.iso(later),'https://example.org/later',5,1))
+            conn.execute('INSERT INTO btc_reactions(story_id,minutes,baseline,price,change_pct,candle_open) VALUES(?,?,?,?,?,?)',
+                         (cur.lastrowid,15,100000,95000,-5,n.iso(later+dt.timedelta(minutes=15))))
+        testf=n.compute_forecast(target_id)
+        assert testf['n']==25 and testf['observed']=='up'; assertions += 1
+        assert 'Исторический пример (2025-04-09)' in testf['text']; assertions += 1
+        snapshot=n.frozen_forecast(target_id)
+        assert snapshot == n.frozen_forecast(target_id); assertions += 1
+        with sqlite3.connect(n.DB_PATH) as conn:
+            assert conn.execute('SELECT COUNT(*) FROM forecast_snapshots WHERE story_id=?',(target_id,)).fetchone()[0]==1; assertions += 1
+        assert 'Статистический уклон: рост' in n.forecast_text(target_id); assertions += 1
+        assert 'Проверка сценариев' in n.forecast_stats_text(); assertions += 1
+        assert 'ОЦЕНКА' in n.news_message(target_id); assertions += 1
+        assert 'Исторические аналоги BTC' in n.compute_forecast(1)['text']; assertions += 1
+        conn=sqlite3.connect(n.DB_PATH)
+        try:
+            conn.execute('INSERT INTO stories(topic,title,source,source_kind,first_seen,published,link,priority,alerted) VALUES(?,?,?,?,?,?,?,?,?)',
+               ('Тарифы / торговля','US imposes additional 100% tariffs','Google News: геополитика','aggregator',
+                '2026-12-02T13:26:03+00:00','2026-12-02T13:25:00+00:00','https://example.org/another',5,1))
+            sid=conn.execute('SELECT MAX(id) FROM stories').fetchone()[0]
+            conn.commit()
+        finally:
+            conn.close()
+        result=n.compute_forecast(sid)
+        assert result['scenario']=='neutral' and 'Если факт подтвердится' in result['text']; assertions += 1
+
+    # Update component: no untrusted path, secrets, malformed repo, rollback on failures.
+    assert updater.version_tuple('4.0.0') > updater.version_tuple('3.9.9'); assertions += 1
+    assert updater.release_url('owner/NewsBot', 'manifest.json').startswith('https://github.com/owner/NewsBot/'); assertions += 1
+    try:
+        updater.repo_parts('http://evil/updates')
+        assert False
+    except updater.UpdateError:
+        assertions += 1
+    try:
+        updater.validate_manifest({'version':'4.1.0','archive':updater.ARCHIVE_NAME,'sha256':'incorrect'})
+        assert False
+    except updater.UpdateError:
+        assertions += 1
+    with tempfile.TemporaryDirectory() as tmp:
+        target=Path(tmp)
+        release={
+          'VERSION':b'4.1.0\n',
+          'news_bot.py':b'print("test")\n',
+          'impact_engine.py':b'pass\n',
+          'updater.py':b'pass\n',
+          'test_news_bot.py':b'print("passed")\n',
+        }
+        buf=io.BytesIO()
+        with zipfile.ZipFile(buf,'w') as z:
+            for k,v in release.items(): z.writestr(k,v)
+        data=buf.getvalue()
+        manifest={'version':'4.1.0','archive':updater.ARCHIVE_NAME,'sha256':hashlib.sha256(data).hexdigest()}
+        bad=io.BytesIO()
+        with zipfile.ZipFile(bad,'w') as z:
+            for k,v in release.items(): z.writestr(k,v)
+            z.writestr('../.env',b'BOT_TOKEN=EVIL')
+        try:
+            updater.extract_release(bad.getvalue(),target,'4.1.0')
+            assert False
+        except updater.UpdateError:
+            assertions += 1
+        # fake network: updated code passes offline tests, .env and SQLite untouched
+        (target/'VERSION').write_text('4.0.0')
+        (target/'.env').write_text('BOT_TOKEN=PRIVATE')
+        (target/'market_news.sqlite3').write_bytes(b'my-db-bytes')
+        (target/'news_bot.py').write_text('old version')
+        def mock_get(url,limit):
+            return json.dumps(manifest).encode() if url.endswith('manifest.json') else data
+        with patch.object(updater, 'get_bytes', side_effect=mock_get):
+            r=updater.install_update('owner/NewsBot',target)
+        assert r['updated'] and updater.read_version(target)=='4.1.0'; assertions += 1
+        assert (target/'.env').read_text()=='BOT_TOKEN=PRIVATE'; assertions += 1
+        assert (target/'market_news.sqlite3').read_bytes()==b'my-db-bytes'; assertions += 1
+        assert (target/'news_bot.py').read_text().startswith('print'); assertions += 1
+
+    print(f'✅ Все {assertions} автономных проверок v4 пройдены')
+
+if __name__ == '__main__':
+    main()

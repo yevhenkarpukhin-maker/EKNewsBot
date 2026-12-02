@@ -9,6 +9,8 @@ on:
       - VERSION
       - news_bot.py
       - impact_engine.py
+      - macro_surprise.py
+      - macro_surprises_template.csv
       - updater.py
       - test_news_bot.py
       - package_release.py
@@ -40,7 +42,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for f in VERSION news_bot.py impact_engine.py updater.py test_news_bot.py package_release.py; do test -f "$f" || { echo "Missing $f"; exit 1; }; done
+          for f in VERSION news_bot.py impact_engine.py macro_surprise.py updater.py test_news_bot.py package_release.py; do test -f "$f" || { echo "Missing $f"; exit 1; }; done
           VERSION="$(cat VERSION)"
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid VERSION"; exit 1; }
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"

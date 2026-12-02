@@ -28,6 +28,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import impact_engine as impact
+import macro_surprise as macro
 import updater
 
 HERE = Path(__file__).resolve().parent
@@ -38,7 +39,7 @@ try:
 except ZoneInfoNotFoundError:
     # Older system timezone databases retain the historical spelling.
     KYIV = ZoneInfo("Europe/Kiev")
-USER_AGENT = "MarketNewsRadar/4.1.0 (+personal RSS reader; respects robots and usage terms)"
+USER_AGENT = "MarketNewsRadar/4.2.0 (+personal RSS reader; respects robots and usage terms)"
 LOG = logging.getLogger("market-news")
 
 
@@ -286,6 +287,7 @@ def init_db():
         );
         """)
         impact.history_init_db(conn)
+        macro.init_db(conn)
         # A v1 SQLite file is retained; add only missing columns.
         columns = {row[1] for row in conn.execute("PRAGMA table_info(feed_state)")}
         if "next_check" not in columns:
@@ -985,6 +987,17 @@ def history_text():
             + "Статус загрузки: " + get_meta("history_state", "ещё не запускалась."))
 
 
+def macro_text():
+    return macro.report(DB_PATH)
+
+def importmacro_text():
+    # Only a fixed local CSV, never arbitrary user-supplied paths.
+    result = macro.import_file(DB_PATH, HERE / 'macro_surprises.csv')
+    output = ['Добавлено макронаблюдений: {}; отклонено: {}.'.format(result['accepted'], result['rejected'])]
+    output.extend(result['errors'][:5])
+    output.append('Статистика: /macro')
+    return '\n'.join(output)
+
 def feederrors_text():
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
@@ -1017,7 +1030,7 @@ def handle_message(message):
         txt = ("Команды: /status — состояние; /recent — последние события; "
                "/trace НОМЕР — источники; /btc НОМЕР — изменение BTC; "
                "/forecast НОМЕР — сценарий и исторические аналоги; /signal НОМЕР — строгий фильтр LONG/SHORT; /stats — проверка сценариев; "
-               "/sources — ленты; /feederrors — ошибки лент; /history — исследование BTC; /backfill — дозагрузить историю; /test — тест; /pause — пауза; /resume — возобновить; "
+               "/sources — ленты; /feederrors — ошибки лент; /history — исследование BTC; /macro — факт против консенсуса; /importmacro — импорт локальных данных; /backfill — дозагрузить историю; /test — тест; /pause — пауза; /resume — возобновить; "
                "/setrepo ВЛАДЕЛЕЦ/РЕПО — задать источник обновлений; /checkupdate — проверить; "
                "/update — установить проверенный выпуск и перезапустить. "
                "Все даты и время — Киев. Это мониторинг, не торговые сигналы.")
@@ -1057,6 +1070,10 @@ def handle_message(message):
         txt = feederrors_text()
     elif command == "/history":
         txt = history_text()
+    elif command == "/macro":
+        txt = macro_text()
+    elif command == "/importmacro":
+        txt = importmacro_text()
     elif command == "/backfill":
         txt = start_research_backfill(force=True)[1]
     elif command == "/pause":

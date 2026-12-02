@@ -12,3 +12,5 @@ release_assets/
 *.log
 .venv/
 venv/
+
+macro_surprises.csv

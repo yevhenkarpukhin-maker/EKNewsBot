@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import news_bot as n
 import impact_engine as impact
+import macro_surprise as macro
 
 RSS = b'''<rss version="2.0"><channel><title>Test</title><item><title>Fed issues FOMC statement: rate cut</title><link>https://example.org/first</link><pubDate>Wed, 18 Dec 2024 19:00:00 GMT</pubDate><description>Federal Reserve cuts interest rates</description></item></channel></rss>'''
 ATOM = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Trump announces a 90 day tariff pause</title><link rel="alternate" href="https://example.org/story"/><published>2025-04-09T17:18:00Z</published></entry></feed>'''
@@ -20,6 +21,57 @@ ATOM = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Trump announc
 
 def main():
     assertions = 0
+    # Surprise measurements are never accepted unless consensus predates release.
+    with tempfile.TemporaryDirectory() as tmp:
+        import csv
+        path = Path(tmp)/'study.db'
+        event = 'BLS-CPI-2025-08-12'
+        when = '2025-08-12T12:30:00+00:00'
+        with sqlite3.connect(path) as conn:
+            impact.history_init_db(conn)
+            macro.init_db(conn)
+            conn.execute('INSERT INTO historical_bls_study '
+                '(event_id,kind,scheduled_utc,calendar_url,measured_utc,baseline,'
+                'change_1,change_5,change_15,change_30,change_60,max_up_60,max_down_60,median_abs_1m_before)'
+                ' VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (event,'CPI',when,'https://www.bls.gov/schedule/2025/',when,
+                 100000,.1,.2,.3,.3,.4,.6,-.4,.05))
+        sample = dict(event_id=event,metric='CPI_MOM',actual='0.4',consensus='0.3',
+            unit='pct_mom',consensus_asof_utc='2025-08-12T12:00:00+00:00',
+            actual_seen_utc='2025-08-12T12:31:00+00:00',
+            consensus_source='https://tradingeconomics.com/calendar',
+            actual_source='https://www.bls.gov/news.release/archives/cpi_08122025.htm')
+        with sqlite3.connect(path) as conn:
+            row=macro.validate(sample,conn,now=dt.datetime(2025,8,13,tzinfo=dt.timezone.utc))
+            assert abs(row[4]-.1)<1e-8; assertions+=1
+            late=dict(sample,consensus_asof_utc=when)
+            try:
+                macro.validate(late,conn,now=dt.datetime(2025,8,13,tzinfo=dt.timezone.utc))
+                raise AssertionError('Future consensus accepted')
+            except macro.SurpriseError:
+                assertions+=1
+            wrong=dict(sample,unit='thousands')
+            try:
+                macro.validate(wrong,conn,now=dt.datetime(2025,8,13,tzinfo=dt.timezone.utc))
+                raise AssertionError('Invalid CPI unit accepted')
+            except macro.SurpriseError:
+                assertions+=1
+        csvpath=Path(tmp)/'macro_surprises.csv'
+        with csvpath.open('w',encoding='utf-8',newline='') as fp:
+            writer=csv.DictWriter(fp,fieldnames=macro.FIELDS)
+            writer.writeheader()
+            writer.writerow(sample)
+            writer.writerow(late)
+        imported=macro.import_file(path,csvpath,now=dt.datetime(2025,8,13,tzinfo=dt.timezone.utc))
+        assert imported['accepted']==1 and imported['rejected']==1; assertions+=1
+        assert macro.import_file(path,csvpath,now=dt.datetime(2025,8,13,tzinfo=dt.timezone.utc))['accepted']==0; assertions+=1
+        assert 'CPI_MOM' in macro.report(path) and 'НЕДОСТАТОЧНО ДАННЫХ' in macro.report(path); assertions+=1
+    with tempfile.TemporaryDirectory() as tmp:
+        blank=Path(tmp)/'blank.db'
+        with sqlite3.connect(blank) as conn:
+            impact.history_init_db(conn)
+        assert 'НЕТ' in macro.report(blank); assertions+=1
+
     assert any(name == "ФРС США — монетарная политика" and kind == "primary" for name,url,kind in n.FEEDS); assertions += 1
     sample = ('<html><body><table><tr><td>Friday, August 1, 2025</td>'
               '<td>08:30 AM</td><td>Employment Situation for July 2025</td>'

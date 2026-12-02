@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import news_bot as n
 import impact_engine as impact
-import macro_surprise as macro
+macro = impact.macro
 
 RSS = b'''<rss version="2.0"><channel><title>Test</title><item><title>Fed issues FOMC statement: rate cut</title><link>https://example.org/first</link><pubDate>Wed, 18 Dec 2024 19:00:00 GMT</pubDate><description>Federal Reserve cuts interest rates</description></item></channel></rss>'''
 ATOM = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Trump announces a 90 day tariff pause</title><link rel="alternate" href="https://example.org/story"/><published>2025-04-09T17:18:00Z</published></entry></feed>'''
@@ -21,6 +21,13 @@ ATOM = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Trump announc
 
 def main():
     assertions = 0
+    # Regression: the v4.1.0 updater permits only these exact file names.
+    legacy_allowed={'VERSION','news_bot.py','impact_engine.py','updater.py',
+        'test_news_bot.py','README_RU.md','historical_events.csv',
+        'source_catalog.csv','.env.example','install_once.sh','package_release.py'}
+    assert updater.ALLOWED.issubset(legacy_allowed); assertions += 1
+    assert 'macro_surprise.py' not in updater.ALLOWED; assertions += 1
+    assert callable(n.macro.validate) and n.macro is impact.macro; assertions += 1
     # Surprise measurements are never accepted unless consensus predates release.
     with tempfile.TemporaryDirectory() as tmp:
         import csv

@@ -28,7 +28,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import impact_engine as impact
-import macro_surprise as macro
+macro = impact.macro
 import updater
 
 HERE = Path(__file__).resolve().parent
@@ -39,7 +39,7 @@ try:
 except ZoneInfoNotFoundError:
     # Older system timezone databases retain the historical spelling.
     KYIV = ZoneInfo("Europe/Kiev")
-USER_AGENT = "MarketNewsRadar/4.2.0 (+personal RSS reader; respects robots and usage terms)"
+USER_AGENT = "MarketNewsRadar/4.2.1 (+personal RSS reader; respects robots and usage terms)"
 LOG = logging.getLogger("market-news")
 
 

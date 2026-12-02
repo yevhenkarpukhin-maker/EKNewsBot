@@ -29,7 +29,6 @@ ALLOWED = {
     'VERSION', 'news_bot.py', 'impact_engine.py', 'updater.py',
     'test_news_bot.py', 'README_RU.md', 'historical_events.csv',
     'source_catalog.csv', '.env.example', 'install_once.sh', 'package_release.py',
-    'macro_surprise.py', 'macro_surprises_template.csv',
 }
 MAX_ARCHIVE_BYTES = 2_500_000
 MAX_TOTAL_BYTES = 6_000_000

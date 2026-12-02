@@ -21,6 +21,44 @@ ATOM = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Trump announc
 
 def main():
     assertions = 0
+    # Verify live point-in-time snapshots without a real API key.
+    with tempfile.TemporaryDirectory() as folder:
+        db = Path(folder)/'te_snapshots.db'
+        with sqlite3.connect(db) as conn:
+            impact.te_init_db(conn)
+        now = dt.datetime(2026,12,2,15,30,tzinfo=dt.timezone.utc)
+        schedule = ('<html><body>Friday, December 4, 2026 08:30 AM Employment Situation'
+                    ' for November 2026</body></html>').encode()
+        row = dict(Country='United States',Event='Non Farm Payrolls',
+                   Date='2026-12-04T13:30:00',DateSpan='0',
+                   Forecast='90K',TEForecast='120K',Actual='',CalendarId='123')
+        def fetch_fixture(url, cap, timeout):
+            if 'bls.gov' in url: return schedule
+            assert 'api.tradingeconomics.com' in url
+            return json.dumps([row, dict(row, Event='Core Inflation Rate MoM'),
+                dict(row,Event='Inflation Rate MoM',Date='2026-12-10T13:30:00')]).encode()
+        result=impact.te_poll(db,'test:key',now,fetch=fetch_fixture)
+        assert result['snapshots']==1 and result['provisional']==0; assertions+=1
+        with sqlite3.connect(db) as conn:
+            original=conn.execute('SELECT consensus FROM te_consensus_snapshots').fetchall()
+        assert original==[(90.0,)]; assertions+=1
+        assert impact.te_classify_event(dict(row,Event='Core Inflation Rate MoM')) is None; assertions+=1
+        assert impact.te_read_value('120K','NFP_K')==120.0; assertions+=1
+        assert impact.te_read_value('0.3%','CPI_MOM')==.3; assertions+=1
+        # TEForecast is proprietary, not consensus: must not backfill it.
+        row['Forecast']=''; row['TEForecast']='150K'
+        assert impact.te_poll(db,'test:key',now,fetch=fetch_fixture)['snapshots']==0; assertions+=1
+        # Actual from TE remains provisional and never counted as verified BLS.
+        row['Actual']='80K'
+        late=dt.datetime(2026,12,4,13,45,tzinfo=dt.timezone.utc)
+        late_result=impact.te_poll(db,'test:key',late,fetch=fetch_fixture)
+        assert late_result['provisional']==1; assertions+=1
+        with sqlite3.connect(db) as conn:
+            macro.init_db(conn)
+            assert conn.execute('SELECT COUNT(*) FROM macro_surprises').fetchone()[0]==0; assertions+=1
+            assert conn.execute('SELECT COUNT(*) FROM te_provisional_actuals').fetchone()[0]==1; assertions+=1
+        assert impact.te_poll(db,'',now,fetch=fetch_fixture)['enabled'] is False; assertions+=1
+
     # Regression: the v4.1.0 updater permits only these exact file names.
     legacy_allowed={'VERSION','news_bot.py','impact_engine.py','updater.py',
         'test_news_bot.py','README_RU.md','historical_events.csv',

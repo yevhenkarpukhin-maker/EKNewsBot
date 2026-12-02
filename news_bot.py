@@ -39,7 +39,7 @@ try:
 except ZoneInfoNotFoundError:
     # Older system timezone databases retain the historical spelling.
     KYIV = ZoneInfo("Europe/Kiev")
-USER_AGENT = "MarketNewsRadar/4.2.1 (+personal RSS reader; respects robots and usage terms)"
+USER_AGENT = "MarketNewsRadar/4.3.0 (+personal RSS reader; respects robots and usage terms)"
 LOG = logging.getLogger("market-news")
 
 
@@ -288,6 +288,7 @@ def init_db():
         """)
         impact.history_init_db(conn)
         macro.init_db(conn)
+        impact.te_init_db(conn)
         # A v1 SQLite file is retained; add only missing columns.
         columns = {row[1] for row in conn.execute("PRAGMA table_info(feed_state)")}
         if "next_check" not in columns:
@@ -944,6 +945,7 @@ def status_text():
             f"Обновления: {update_repo if update_repo else 'источник GitHub пока не подключён'}\n"
             f"Перевод: {os.getenv('TRANSLATION_MODE', 'mymemory')} (только заголовки)\n"
             f"BTC: {btc_health}\n"
+            f"Архив ожиданий до релиза: /macrolive\n"
             + ("Ленты с ошибками: " + ", ".join(x[0] for x in errors) if errors else ""))
 
 
@@ -985,6 +987,42 @@ def start_research_backfill(force=False):
 def history_text():
     return (impact.history_summary(DB_PATH) + "\n"
             + "Статус загрузки: " + get_meta("history_state", "ещё не запускалась."))
+
+
+
+_TE_THREAD = None
+_TE_LOCK = threading.Lock()
+
+def start_te_poll():
+    """Licensed economic calendar lookup in background. Never log credentials."""
+    global _TE_THREAD
+    key = os.getenv("TRADING_ECONOMICS_KEY", "").strip()
+    if not key:
+        return False, "Ключ Trading Economics не настроен. /macrolive"
+    with _TE_LOCK:
+        if _TE_THREAD is not None and _TE_THREAD.is_alive():
+            return False, "Сверка Trading Economics уже выполняется."
+        def work():
+            try:
+                result = impact.te_poll(DB_PATH, key)
+                note = ("Снято новых прогнозов: {}; предварительных фактов: {}. {}"
+                        ).format(result.get('snapshots', 0), result.get('provisional', 0),
+                                 result.get('status',''))
+                set_meta("te_status", note)
+                LOG.info("Макроэкономический календарь TE: %s", note)
+            except Exception:
+                # URL exceptions may include credentials: do NOT log raw exceptions.
+                set_meta("te_status", "Сбой получения TE. Проверь подписку и /macrolive.")
+                LOG.warning("TE запрос завершился ошибкой (детали скрыты для защиты API-ключа)")
+        _TE_THREAD = threading.Thread(target=work,name="te-cal-snapshots",daemon=True)
+        _TE_THREAD.start()
+    return True, "Проверяю календарь Trading Economics. Результат: /macrolive."
+
+
+def macrolive_text():
+    return (impact.te_summary(DB_PATH,configured=bool(
+                os.getenv("TRADING_ECONOMICS_KEY", "").strip())) +
+            "\nПоследняя проверка: " + get_meta("te_status","ещё не запускалась."))
 
 
 def macro_text():
@@ -1030,7 +1068,7 @@ def handle_message(message):
         txt = ("Команды: /status — состояние; /recent — последние события; "
                "/trace НОМЕР — источники; /btc НОМЕР — изменение BTC; "
                "/forecast НОМЕР — сценарий и исторические аналоги; /signal НОМЕР — строгий фильтр LONG/SHORT; /stats — проверка сценариев; "
-               "/sources — ленты; /feederrors — ошибки лент; /history — исследование BTC; /macro — факт против консенсуса; /importmacro — импорт локальных данных; /backfill — дозагрузить историю; /test — тест; /pause — пауза; /resume — возобновить; "
+               "/sources — ленты; /feederrors — ошибки лент; /history — исследование BTC; /macro — факт против консенсуса; /macrolive — архив прогнозов до релиза; /tesync — сверка TE; /importmacro — импорт локальных данных; /backfill — дозагрузить историю; /test — тест; /pause — пауза; /resume — возобновить; "
                "/setrepo ВЛАДЕЛЕЦ/РЕПО — задать источник обновлений; /checkupdate — проверить; "
                "/update — установить проверенный выпуск и перезапустить. "
                "Все даты и время — Киев. Это мониторинг, не торговые сигналы.")
@@ -1072,6 +1110,10 @@ def handle_message(message):
         txt = history_text()
     elif command == "/macro":
         txt = macro_text()
+    elif command == "/macrolive":
+        txt = macrolive_text()
+    elif command == "/tesync":
+        txt = start_te_poll()[1]
     elif command == "/importmacro":
         txt = importmacro_text()
     elif command == "/backfill":
@@ -1168,11 +1210,15 @@ def main():
         print("\nПРИВЯЗКА TELEGRAM: откройте своего бота и отправьте /start " + get_pairing_code() + "\nНе передавайте этот код другим.\n")
     print("Bot monitoring started. Для остановки нажмите Ctrl+C.\n")
     start_research_backfill()
+    next_te_poll = 0
     offset = int(get_meta("tg_offset", "0"))
     next_poll = 0
     next_btc_poll = time.monotonic() + 20
     try:
         while True:
+            if time.monotonic() >= next_te_poll:
+                start_te_poll()
+                next_te_poll = time.monotonic() + 1800  # 30min
             if time.monotonic() >= next_poll:
                 poll_feeds(min_score)
                 next_poll = time.monotonic() + 15  # per-feed schedule and throttling in poll_feeds

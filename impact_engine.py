@@ -615,3 +615,224 @@ macro = _macro_types.SimpleNamespace(
     utc_value=utc_value, init_db=init_db, validate=validate,
     import_file=import_file, groups=groups, report=report,
 )
+
+
+# --- Trading Economics point-in-time forward snapshot collector ---
+# Requires the user's own licensed API access, kept ONLY in local .env.
+# A provider's "Forecast" is survey consensus; never substitute "TEForecast".
+# This collector does not backfill historical forecast values post hoc.
+import urllib.error as _te_urlerror
+
+TE_CALENDAR_URL = "https://api.tradingeconomics.com/calendar/country/united%20states/{}/{}"
+TE_METRIC_EVENT_NAMES = {
+    "inflation rate mom": ("CPI_MOM", "CPI", "pct_mom"),
+    "ppi mom": ("PPI_MOM", "PPI", "pct_mom"),
+    "producer prices mom": ("PPI_MOM", "PPI", "pct_mom"),
+    "non farm payrolls": ("NFP_K", "NFP", "thousands"),
+}
+TE_INDICATOR_URLS = {
+    "CPI_MOM": "https://tradingeconomics.com/united-states/inflation-rate-mom",
+    "PPI_MOM": "https://tradingeconomics.com/united-states/producer-prices-change",
+    "NFP_K": "https://tradingeconomics.com/united-states/non-farm-payrolls",
+}
+
+def te_init_db(conn):
+    conn.executescript("""CREATE TABLE IF NOT EXISTS te_bls_schedule (
+       event_id TEXT PRIMARY KEY,kind TEXT NOT NULL, scheduled_utc TEXT NOT NULL,
+       fetched_utc TEXT NOT NULL, source_url TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS te_consensus_snapshots (
+       id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL,metric TEXT NOT NULL,
+       consensus REAL NOT NULL,unit TEXT NOT NULL, observed_utc TEXT NOT NULL,
+       scheduled_utc TEXT NOT NULL,provider_event_id TEXT,source_url TEXT NOT NULL,
+       UNIQUE(event_id,metric,observed_utc));
+    CREATE INDEX IF NOT EXISTS idx_te_snapshots ON te_consensus_snapshots(event_id,metric);
+    CREATE TABLE IF NOT EXISTS te_provisional_actuals (
+       event_id TEXT NOT NULL, metric TEXT NOT NULL, actual REAL NOT NULL,
+       observed_utc TEXT NOT NULL, source_url TEXT NOT NULL,
+       PRIMARY KEY(event_id,metric));
+    """)
+
+def te_classify_event(entry):
+    if str(entry.get("Country", "")).lower().strip() not in ("united states", "usa"):
+        return None
+    if str(entry.get("DateSpan", "0")) != "0":
+        return None
+    name = re.sub(r"\s+", " ", re.sub(r"[^a-zA-Z ]+", " ",
+        str(entry.get("Event") or entry.get("Category") or "").lower())).strip()
+    # Explicit indicators prevent matching CPI index, Core CPI, YoY, or ADP.
+    return TE_METRIC_EVENT_NAMES.get(name)
+
+def te_read_value(value, metric):
+    if value is None or isinstance(value, bool):
+        return None
+    s = str(value).replace(",", "").replace(" ", "").strip()
+    if not s or s in ("-", "--", "N/A", "null"):
+        return None
+    if metric in ("CPI_MOM", "PPI_MOM"):
+        if not s.endswith("%"):
+            return None
+        s = s[:-1]
+    elif metric == "NFP_K":
+        if s.upper().endswith("K"):
+            s = s[:-1]
+        elif any(x in s.upper() for x in ("M", "%", "B")):
+            return None
+    try:
+        x = float(s)
+    except ValueError:
+        return None
+    lo, hi = METRICS[metric][2:]
+    return x if math.isfinite(x) and lo <= x <= hi else None
+
+def te_response_date(value):
+    # TE's Date field is documented as UTC although its ISO string lacks a Z.
+    if not isinstance(value, str):
+        return None
+    try:
+        result = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return result.replace(tzinfo=UTC) if result.tzinfo is None else result.astimezone(UTC)
+    except ValueError:
+        return None
+
+def te_fetch_json(key, now, fetch=_history_fetch):
+    start = (now - dt.timedelta(days=2)).date().isoformat()
+    end = (now + dt.timedelta(days=8)).date().isoformat()
+    url = TE_CALENDAR_URL.format(start, end) + "?c=" + urllib.parse.quote(key, safe="") + "&f=json"
+    # Never put URL, request errors or token values in logs or Telegram.
+    try:
+        raw = fetch(url, 2_000_000, 18)
+        entries = json.loads(raw.decode("utf-8"))
+        if not isinstance(entries, list):
+            raise ValueError("unexpected response")
+        return entries
+    except _te_urlerror.HTTPError as exc:
+        raise RuntimeError("Trading Economics: HTTP {}".format(exc.code))
+    except (_te_urlerror.URLError, ValueError, UnicodeError, OSError):
+        raise RuntimeError("Trading Economics: запрос не выполнен или некорректный JSON")
+
+def te_calendar_events(conn, now, fetch=_history_fetch):
+    te_init_db(conn)
+    today = now.date()
+    cached = conn.execute(
+        "SELECT event_id,kind,scheduled_utc FROM te_bls_schedule "
+        "WHERE fetched_utc>=? AND scheduled_utc>=? AND scheduled_utc<=?",
+        ((now - dt.timedelta(hours=12)).isoformat(),
+         (now - dt.timedelta(days=3)).isoformat(),
+         (now + dt.timedelta(days=9)).isoformat())
+    ).fetchall()
+    if cached:
+        return {r[0]: (r[1], dt.datetime.fromisoformat(r[2])) for r in cached}
+    events = {}
+    for year in (today.year, today.year + 1):
+        if year > (now + dt.timedelta(days=9)).year:
+            continue
+        try:
+            data = fetch(HISTORY_CALENDAR.format(year=year), 1_500_000, 16)
+            for event_id, kind, scheduled, source in history_parse_calendar(data, year):
+                if now - dt.timedelta(days=3) <= scheduled <= now + dt.timedelta(days=9):
+                    events[event_id] = (kind, scheduled)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO te_bls_schedule "
+                        "(event_id,kind,scheduled_utc,fetched_utc,source_url) VALUES(?,?,?,?,?)",
+                        (event_id,kind,scheduled.isoformat(),now.isoformat(),source))
+        except Exception:
+            # Never pair a TE event with unverifiable BLS schedule data.
+            continue
+    conn.commit()
+    return events
+
+def te_poll(db_path, api_key, now=None, fetch=_history_fetch):
+    """Collect only real pre-release observations. Never fabricate historical PIT."""
+    now = now or dt.datetime.now(UTC)
+    if now.tzinfo is None:
+        raise ValueError("now must have UTC offset")
+    now = now.astimezone(UTC)
+    if not api_key or len(api_key.strip()) < 4:
+        return {"enabled": False, "snapshots":0, "provisional":0,
+                "status": "Нет ключа Trading Economics в локальном .env."}
+    with sqlite3.connect(db_path, timeout=30) as conn:
+        te_init_db(conn)
+        schedule = te_calendar_events(conn, now, fetch)
+        if not schedule:
+            return {"enabled": True, "snapshots":0, "provisional":0,
+                    "status": "Не получен официальный календарь BLS: импорт отключён."}
+        items = te_fetch_json(api_key.strip(), now, fetch)
+        snap, provisional, rejected = 0, 0, 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            mapped = te_classify_event(item)
+            if not mapped:
+                continue
+            metric, kind, unit = mapped
+            scheduled_te = te_response_date(item.get("Date"))
+            if not scheduled_te:
+                rejected += 1
+                continue
+            events = [(eid, sched) for eid,(k,sched) in schedule.items()
+                      if k == kind and abs((scheduled_te - sched).total_seconds()) <= 120]
+            if len(events) != 1:
+                rejected += 1
+                continue
+            event_id, official = events[0]
+            if now <= official - dt.timedelta(minutes=5) and now >= official - dt.timedelta(days=7):
+                if item.get("Actual") not in (None, "", "-"):
+                    rejected += 1
+                    continue
+                estimate = te_read_value(item.get("Forecast"),metric)
+                if estimate is None:
+                    continue
+                # Capture on first sight and whenever forecast changes; local time
+                # is the observable receipt time (not provider's revision timestamp).
+                latest = conn.execute(
+                    "SELECT consensus FROM te_consensus_snapshots WHERE event_id=? "
+                    "AND metric=? ORDER BY id DESC LIMIT 1", (event_id,metric)).fetchone()
+                if not latest or abs(latest[0]-estimate) > 1e-9:
+                    conn.execute(
+                        "INSERT INTO te_consensus_snapshots "
+                        "(event_id,metric,consensus,unit,observed_utc,scheduled_utc,provider_event_id,source_url) "
+                        "VALUES(?,?,?,?,?,?,?,?)",
+                        (event_id,metric,estimate,unit,now.isoformat(),official.isoformat(),
+                         str(item.get("CalendarId","")),TE_INDICATOR_URLS[metric]))
+                    snap += 1
+            elif official <= now <= official + dt.timedelta(days=2):
+                # TE actual is provisional; do NOT put it in the verified
+                # macro_surprises table until independently verified with BLS.
+                preceding = conn.execute(
+                    "SELECT id FROM te_consensus_snapshots WHERE event_id=? AND metric=? "
+                    "AND observed_utc<=? LIMIT 1",
+                    (event_id,metric,(official-dt.timedelta(minutes=5)).isoformat())).fetchone()
+                if not preceding:
+                    continue
+                actual = te_read_value(item.get("Actual"),metric)
+                if actual is None:
+                    continue
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO te_provisional_actuals "
+                    "(event_id,metric,actual,observed_utc,source_url) VALUES(?,?,?,?,?)",
+                    (event_id,metric,actual,now.isoformat(),TE_INDICATOR_URLS[metric]))
+                provisional += int(cur.rowcount == 1)
+        conn.commit()
+    return {"enabled": True,"snapshots":snap,"provisional":provisional,
+            "rejected":rejected,"status":"Снимки сохраняются; факты TE предварительные, не подтверждены по первоисточнику BLS."}
+
+def te_summary(db_path, configured=False):
+    with sqlite3.connect(db_path,timeout=15) as conn:
+        te_init_db(conn)
+        count = conn.execute("SELECT COUNT(*) FROM te_consensus_snapshots").fetchone()[0]
+        paired = conn.execute("SELECT COUNT(*) FROM te_provisional_actuals").fetchone()[0]
+        upcoming = conn.execute(
+            "SELECT event_id,metric,consensus,observed_utc,scheduled_utc "
+            "FROM te_consensus_snapshots ORDER BY id DESC LIMIT 5").fetchall()
+    rows = ["📅 Trading Economics → макроожидания BTC",
+            "API-ключ: {}. Снимков консенсуса: {}. Предварительных фактов: {}.".format(
+                "настроен" if configured else "НЕ настроен",count,paired)]
+    for event_id,metric,consensus,stamp,event in upcoming:
+        rows.append("{} / {}: консенсус {}, записан {} UTC, релиз {} UTC.".format(
+            event_id,metric,consensus,stamp[11:16],event[:16].replace("T"," ")))
+    rows.extend([
+        "Это архив реально увиденных значений Forecast. TEForecast не используется.",
+        "Без API-доступа новые снимки не поступают. Данные до установки ключа не восстанавливаются.",
+        "Прогноз LONG/SHORT НЕ вычисляется без независимой проверки факта BLS и отдельного теста на истории."
+    ])
+    return "\n".join(rows)[:3750]

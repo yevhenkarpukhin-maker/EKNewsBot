@@ -28,6 +28,12 @@ def main():
     assert n.classify(a[0]['title'], '', 'Белый дом')[1] >= 4; assertions += 1
     assert n.similarity('Trump announces tariffs China', 'China tariffs announced by Trump') > .50; assertions += 1
     assert n.classify('Easy pie recipe', 'without flour', 'CoinDesk') == (None, 0); assertions += 1
+    # Non-breaking legal advice about tariff compliance must not trigger alerts.
+    tariff_article = 'Tariff-ied! – Tariff Stacking: Managing Multiple Duties and Mitigating Import Costs - JD Supra'
+    assert n.classify(tariff_article, '', 'Google News: геополитика') == ('Тарифы / торговля', 2); assertions += 1
+    assert n.classify('How to prepare for the next Fed meeting', '', 'Google News: ставки и инфляция')[1] <= 2; assertions += 1
+    # Actual new tariff action must still get high priority.
+    assert n.classify('US imposes new 100% tariffs on imports', '', 'Google News: геополитика')[1] >= 4; assertions += 1
 
     # Kyiv winter +2 hours / summer +3 hours; also correct across Kyiv DST switch.
     assert n.kyiv_time('2026-12-02T13:00:00+00:00') == '02.12.2026 15:00:00 (Киев)'; assertions += 1

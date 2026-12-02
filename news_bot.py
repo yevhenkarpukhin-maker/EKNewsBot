@@ -203,6 +203,17 @@ def classify(title, summary, source):
     topic, hits = matches[0]
     if hits == 0:
         return None, 0
+    # Editorial/compliance explainers that mention market-moving keywords are
+    # not fresh catalysts. Keep in the database as low-priority research only.
+    # Match TITLE (not summary): a breaking announcement can discuss these terms.
+    editorial = re.search(
+        r"\b(?:tariff stacking|managing multiple duties|mitigating import costs|"
+        r"compliance checklist|compliance guide|beginner.s guide|a guide to|"
+        r"how to|what to know|explainer|webinar|practical guide)\b",
+        title, re.I,
+    )
+    if editorial:
+        return topic, 2
     # SEC emits hundreds of irrelevant releases; allow only digital-asset topics.
     if source == "SEC" and topic != "Крипторынок / регулирование":
         return None, 0

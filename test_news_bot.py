@@ -21,6 +21,35 @@ ATOM = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Trump announc
 
 def main():
     assertions = 0
+    # Free mode does not use a licensed source or invent direction.
+    with tempfile.TemporaryDirectory() as tempdir:
+        db=Path(tempdir)/'macro_free.db'
+        with sqlite3.connect(db) as conn:
+            impact.history_init_db(conn)
+            for k,r in enumerate(('CPI','NFP','PPI')):
+                d='2026-10-0{}'.format(k+1)
+                conn.execute(
+                    'INSERT INTO historical_bls_study '
+                    '(event_id,kind,scheduled_utc,calendar_url,measured_utc,baseline,'
+                    'change_1,change_5,change_15,change_30,change_60,max_up_60,max_down_60,median_abs_1m_before)'
+                    ' VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                    ('BLS-'+r+'-'+d,r,d+'T12:30:00+00:00',
+                     'https://www.bls.gov/schedule/2026/',d+'T13:30:00+00:00',
+                     100000,.11,.19,.33,.40,.12,.65,-.27,.05))
+        report=impact.free_macro_summary(db)
+        assert 'CPI — 1 событий' in report and 'NFP — 1 событий' in report; assertions+=1
+        assert 'НЕ сигнал LONG/SHORT' in report and '+0.33%' in report; assertions+=1
+        assert 'ключ' not in report.lower(); assertions+=1
+        schedule=('<html><body>Friday, December 4, 2026 08:30 AM '
+                  'Employment Situation for November 2026</body></html>').encode()
+        now=dt.datetime(2026,12,2,15,30,tzinfo=dt.timezone.utc)
+        def calendar_fixture(url,cap,timeout): return schedule
+        nxt=impact.free_next_macro(now,fetch=calendar_fixture)
+        assert '04.12.2026 15:30' in nxt and 'NFP' in nxt; assertions+=1
+        def inaccessible(url,cap,timeout): raise OSError('offline')
+        no_calendar=impact.free_next_macro(now,fetch=inaccessible)
+        assert 'не удалось проверить' in no_calendar; assertions+=1
+
     # Verify live point-in-time snapshots without a real API key.
     with tempfile.TemporaryDirectory() as folder:
         db = Path(folder)/'te_snapshots.db'

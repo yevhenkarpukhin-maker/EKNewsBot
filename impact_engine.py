@@ -836,3 +836,94 @@ def te_summary(db_path, configured=False):
         "Прогноз LONG/SHORT НЕ вычисляется без независимой проверки факта BLS и отдельного теста на истории."
     ])
     return "\n".join(rows)[:3750]
+
+
+# --- FREE macro research: BLS and Binance only; no consensus is invented ---
+def free_macro_summary(db_path):
+    """Descriptive event-window moves. No causal or directional trading claim."""
+    with sqlite3.connect(db_path, timeout=20) as conn:
+        history_init_db(conn)
+        rows = conn.execute(
+            "SELECT kind,change_1,change_5,change_15,change_30,change_60,"
+            "max_up_60,max_down_60 FROM historical_bls_study ORDER BY scheduled_utc"
+        ).fetchall()
+    if not rows:
+        return "Бесплатная статистика BTC пока не загружена. Используй /backfill."
+    lines = [
+        "📊 Бесплатное исследование BTC/USDT Spot (BLS + Binance)",
+        "Без подписок. BTC от последней закрытой свечи до релиза BLS.",
+        "Разбивка по CPI, NFP и PPI за доступный период:",
+    ]
+    for kind in ("CPI", "NFP", "PPI"):
+        seq = [r for r in rows if r[0] == kind]
+        if not seq:
+            continue
+        value = lambda index: [float(r[index]) for r in seq]
+        steps = " / ".join(
+            "{}м {:+.2f}%".format(minutes,statistics.median(value(index)))
+            for minutes,index in ((1,1),(5,2),(15,3),(30,4),(60,5))
+        )
+        n=len(seq)
+        significant=sum(abs(r[3]) >= .30 for r in seq)
+        turning=sum((r[1] >= .10 and r[3] <= -.10) or
+                    (r[1] <= -.10 and r[3] >= .10) for r in seq)
+        lines.extend([
+            "{} — {} событий".format(kind,n),
+            " Медиана BTC: " + steps,
+            " За 15м: рост {}/{}; |движение| >=0.30%: {}/{}; "
+            "обратное движение 1→15м (от ±0.1%): {}/{}.".format(
+                sum(r[3]>0 for r in seq),n,significant,n,turning,n),
+            " Экстремумы за 60м (медиана): вверх {:+.2f}%, вниз {:+.2f}%.".format(
+                statistics.median(value(6)),statistics.median(value(7))),
+        ])
+    lines.append(
+        "Важно: это описание реакций без учёта консенсуса и фоновых событий; "
+        "это НЕ вероятность дальнейшего роста или падения и НЕ сигнал LONG/SHORT."
+    )
+    lines.append(
+        "Бесплатный модельный ориентир по CPI (не консенсус аналитиков): "
+        "https://www.clevelandfed.org/indicators-and-data/inflation-nowcasting"
+    )
+    return "\n".join(lines)[:3900]
+
+
+def free_next_macro(now=None, fetch=_history_fetch):
+    """Only official BLS schedule. Never infer a release if calendar is unavailable."""
+    now = now or dt.datetime.now(HISTORY_UTC)
+    if now.tzinfo is None:
+        raise ValueError("now must be timezone-aware")
+    now = now.astimezone(HISTORY_UTC)
+    horizon = now + dt.timedelta(days=65)
+    events, errors = {}, []
+    for year in range(now.year, horizon.year + 1):
+        try:
+            raw = fetch(HISTORY_CALENDAR.format(year=year), 1_500_000, 12)
+            for row in history_parse_calendar(raw,year):
+                if now < row[2] <= horizon:
+                    events[row[0]]=row
+        except Exception:
+            errors.append(str(year))
+    if not events:
+        return (
+            "Официальный календарь BLS на ближайшие 65 дней не удалось проверить. "
+            "Проверь https://www.bls.gov/schedule/ — даты не угадываются."
+        )
+    lines=[
+        "📅 Ближайшие CPI / NFP / PPI — официальный календарь BLS",
+        "Время Киев (автоматический переход лето/зима).",
+    ]
+    kyiv=ZoneInfo("Europe/Kyiv")
+    for event_id,kind,when,source in sorted(events.values(),key=lambda r:r[2])[:12]:
+        lines.append("{} — {} ({})".format(
+            when.astimezone(kyiv).strftime("%d.%m.%Y %H:%M"),
+            kind, event_id
+        ))
+    lines.append(
+        "Даты официальные; рыночный консенсус бесплатно не предоставлен. "
+        "Это план релизов, а не прогноз цены BTC."
+    )
+    if errors:
+        lines.append("Не удалось проверить календарь за годы: "+", ".join(errors))
+    lines.append("Первоисточник: https://www.bls.gov/schedule/")
+    return "\n".join(lines)
+

@@ -39,7 +39,7 @@ try:
 except ZoneInfoNotFoundError:
     # Older system timezone databases retain the historical spelling.
     KYIV = ZoneInfo("Europe/Kiev")
-USER_AGENT = "MarketNewsRadar/4.3.0 (+personal RSS reader; respects robots and usage terms)"
+USER_AGENT = "MarketNewsRadar/4.3.1 (+personal RSS reader; respects robots and usage terms)"
 LOG = logging.getLogger("market-news")
 
 
@@ -945,7 +945,7 @@ def status_text():
             f"Обновления: {update_repo if update_repo else 'источник GitHub пока не подключён'}\n"
             f"Перевод: {os.getenv('TRANSLATION_MODE', 'mymemory')} (только заголовки)\n"
             f"BTC: {btc_health}\n"
-            f"Архив ожиданий до релиза: /macrolive\n"
+            f"Бесплатная статистика: /macrofree; календарь релизов: /nextmacro\n"
             + ("Ленты с ошибками: " + ", ".join(x[0] for x in errors) if errors else ""))
 
 
@@ -1025,6 +1025,16 @@ def macrolive_text():
             "\nПоследняя проверка: " + get_meta("te_status","ещё не запускалась."))
 
 
+
+
+def macrofree_text():
+    return impact.free_macro_summary(DB_PATH)
+
+
+def nextmacro_text():
+    return impact.free_next_macro()
+
+
 def macro_text():
     return macro.report(DB_PATH)
 
@@ -1068,7 +1078,7 @@ def handle_message(message):
         txt = ("Команды: /status — состояние; /recent — последние события; "
                "/trace НОМЕР — источники; /btc НОМЕР — изменение BTC; "
                "/forecast НОМЕР — сценарий и исторические аналоги; /signal НОМЕР — строгий фильтр LONG/SHORT; /stats — проверка сценариев; "
-               "/sources — ленты; /feederrors — ошибки лент; /history — исследование BTC; /macro — факт против консенсуса; /macrolive — архив прогнозов до релиза; /tesync — сверка TE; /importmacro — импорт локальных данных; /backfill — дозагрузить историю; /test — тест; /pause — пауза; /resume — возобновить; "
+               "/sources — ленты; /feederrors — ошибки лент; /history — исследование BTC; /macrofree — бесплатная статистика BTC; /nextmacro — будущие CPI/NFP/PPI; /macro — факт против консенсуса; /importmacro — импорт локальных данных; /backfill — дозагрузить историю; /test — тест; /pause — пауза; /resume — возобновить; "
                "/setrepo ВЛАДЕЛЕЦ/РЕПО — задать источник обновлений; /checkupdate — проверить; "
                "/update — установить проверенный выпуск и перезапустить. "
                "Все даты и время — Киев. Это мониторинг, не торговые сигналы.")
@@ -1110,6 +1120,10 @@ def handle_message(message):
         txt = history_text()
     elif command == "/macro":
         txt = macro_text()
+    elif command == "/macrofree":
+        txt = macrofree_text()
+    elif command == "/nextmacro":
+        txt = nextmacro_text()
     elif command == "/macrolive":
         txt = macrolive_text()
     elif command == "/tesync":

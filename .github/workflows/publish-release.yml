@@ -5,6 +5,7 @@ on:
   push:
     branches: [main]
     paths:
+      - .github/workflows/publish-release.yml
       - VERSION
       - news_bot.py
       - impact_engine.py

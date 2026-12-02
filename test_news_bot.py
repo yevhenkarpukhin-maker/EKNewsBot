@@ -20,6 +20,22 @@ ATOM = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Trump announc
 
 def main():
     assertions = 0
+    assert any(name == "ФРС США — монетарная политика" and kind == "primary" for name,url,kind in n.FEEDS); assertions += 1
+    sample = ('<html><body><table><tr><td>Friday, August 1, 2025</td>'
+              '<td>08:30 AM</td><td>Employment Situation for July 2025</td>'
+              '</tr></table></body></html>')
+    events = impact.history_parse_calendar(sample, 2025)
+    assert len(events) == 1 and events[0][1] == "NFP"; assertions += 1
+    assert events[0][2].isoformat() == "2025-08-01T12:30:00+00:00"; assertions += 1
+    assert impact.history_parse_calendar(sample, 2026) == []; assertions += 1
+    assert impact._history_stamp_ms(1735689600000000) == 1735689600000; assertions += 1
+    minute = int(events[0][2].timestamp()) // 60
+    bars = {i:(100., 101., 99., 100.+(i-minute+1)*.1) for i in range(minute-65, minute+65)}
+    studied = impact.history_measure(events[0][2], bars)
+    assert studied and abs(studied[0] - 100.) < 1e-9; assertions += 1
+    assert abs(studied[3] - 1.5) < 1e-9; assertions += 1
+    del bars[minute+59]
+    assert impact.history_measure(events[0][2], bars) is None; assertions += 1
     r = n.parse_rss(RSS)
     assert len(r) == 1 and r[0]['published'] == '2024-12-18T19:00:00+00:00'; assertions += 1
     assert n.classify(r[0]['title'], r[0]['summary'], 'ФРС США')[1] >= 4; assertions += 1

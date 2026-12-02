@@ -19,6 +19,7 @@ import secrets
 import sqlite3
 import sys
 import time
+import threading
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -37,7 +38,7 @@ try:
 except ZoneInfoNotFoundError:
     # Older system timezone databases retain the historical spelling.
     KYIV = ZoneInfo("Europe/Kiev")
-USER_AGENT = "MarketNewsRadar/4.0.3 (+personal RSS reader; respects robots and usage terms)"
+USER_AGENT = "MarketNewsRadar/4.1.0 (+personal RSS reader; respects robots and usage terms)"
 LOG = logging.getLogger("market-news")
 
 
@@ -117,6 +118,7 @@ def gnews(query):
 # Google News is an indexing service, not an original breaking-news source.
 FEEDS = [
     ("ФРС США", "https://www.federalreserve.gov/feeds/press_all.xml", "primary"),
+    ("ФРС США — монетарная политика", "https://www.federalreserve.gov/feeds/press_monetary.xml", "primary"),
     ("BLS — статистика США", "https://www.bls.gov/feed/bls_latest.rss", "primary"),
     ("ЕЦБ", "https://www.ecb.europa.eu/rss/press.html", "primary"),
     ("SEC", "https://www.sec.gov/news/pressreleases.rss", "primary"),
@@ -222,7 +224,7 @@ def classify(title, summary, source):
         score += 1
     if any(k in text for k in WEAK):
         score -= 1
-    if topic in ("Ставки / ФРС", "Инфляция", "Занятость / экономика") and source in ("ФРС США", "BLS — статистика США", "ЕЦБ"):
+    if topic in ("Ставки / ФРС", "Инфляция", "Занятость / экономика") and (source.startswith("ФРС США") or source in ("BLS — статистика США", "ЕЦБ")):
         score += 1
     # Discussion of an old stolen-asset wallet movement is not a new hack.
     if impact.scenario(title).tag in ('crypto_wallet_transfer', 'commentary'):
@@ -283,6 +285,7 @@ def init_db():
             model_version TEXT NOT NULL
         );
         """)
+        impact.history_init_db(conn)
         # A v1 SQLite file is retained; add only missing columns.
         columns = {row[1] for row in conn.execute("PRAGMA table_info(feed_state)")}
         if "next_check" not in columns:
@@ -942,6 +945,57 @@ def status_text():
             + ("Ленты с ошибками: " + ", ".join(x[0] for x in errors) if errors else ""))
 
 
+
+_HISTORY_THREAD = None
+_HISTORY_LOCK = threading.Lock()
+
+def start_research_backfill(force=False):
+    """Run local research without blocking Telegram long polling."""
+    global _HISTORY_THREAD
+    with _HISTORY_LOCK:
+        if _HISTORY_THREAD and _HISTORY_THREAD.is_alive():
+            return False, "Исследование уже выполняется."
+        today = now_utc().astimezone(KYIV).date().isoformat()
+        if not force and get_meta("history_attempt_day") == today:
+            return False, "Сегодня исследование уже запускалось."
+        set_meta("history_attempt_day", today)
+        set_meta("history_state", "Выполняется исследование исторических релизов BLS.")
+        def job():
+            try:
+                result = impact.history_backfill(DB_PATH)
+                errs = result.get("errors", [])
+                report = ("Событий в календаре: {}; добавлено замеров: {}; всего: {}; "
+                          "ошибок (первые 12): {}").format(
+                              result["calendar_events"], result["inserted"],
+                              result["total"], len(errs))
+                if errs:
+                    report += "\n" + "\n".join(errs[:3])
+                set_meta("history_state", report)
+                LOG.info("Исторический анализ: %s", report)
+            except Exception as exc:
+                set_meta("history_state", "Ошибка исследования: " + str(exc)[:250])
+                LOG.warning("Историческое исследование: %s", exc)
+        _HISTORY_THREAD = threading.Thread(target=job, name="bls-btc-history", daemon=True)
+        _HISTORY_THREAD.start()
+    return True, "Исследование BLS и минутных свечей BTC запущено. Результаты: /history."
+
+
+def history_text():
+    return (impact.history_summary(DB_PATH) + "\n"
+            + "Статус загрузки: " + get_meta("history_state", "ещё не запускалась."))
+
+
+def feederrors_text():
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute(
+            "SELECT source,last_error FROM feed_state WHERE last_error IS NOT NULL "
+            "ORDER BY source LIMIT 13").fetchall()
+    if not rows:
+        return "RSS: зарегистрированных ошибок сейчас нет."
+    return "Ошибки RSS:\n" + "\n".join(
+        "{}: {}".format(name, (error or "")[:160]) for name,error in rows)
+
+
 def handle_message(message):
     chat = str(message.get("chat", {}).get("id", ""))
     body = (message.get("text") or "").strip()
@@ -963,7 +1017,7 @@ def handle_message(message):
         txt = ("Команды: /status — состояние; /recent — последние события; "
                "/trace НОМЕР — источники; /btc НОМЕР — изменение BTC; "
                "/forecast НОМЕР — сценарий и исторические аналоги; /signal НОМЕР — строгий фильтр LONG/SHORT; /stats — проверка сценариев; "
-               "/sources — ленты; /test — тест; /pause — пауза; /resume — возобновить; "
+               "/sources — ленты; /feederrors — ошибки лент; /history — исследование BTC; /backfill — дозагрузить историю; /test — тест; /pause — пауза; /resume — возобновить; "
                "/setrepo ВЛАДЕЛЕЦ/РЕПО — задать источник обновлений; /checkupdate — проверить; "
                "/update — установить проверенный выпуск и перезапустить. "
                "Все даты и время — Киев. Это мониторинг, не торговые сигналы.")
@@ -999,6 +1053,12 @@ def handle_message(message):
         txt = signal_text(story_id)
     elif command == "/sources":
         txt = "Источники:\n" + "\n".join(f"• {name} [{kind}]" for name,_,kind in FEEDS)
+    elif command == "/feederrors":
+        txt = feederrors_text()
+    elif command == "/history":
+        txt = history_text()
+    elif command == "/backfill":
+        txt = start_research_backfill(force=True)[1]
     elif command == "/pause":
         set_meta("paused", "1")
         txt = "⏸ Уведомления остановлены (сбор новостей продолжается)."
@@ -1090,6 +1150,7 @@ def main():
     if not paired_chat():
         print("\nПРИВЯЗКА TELEGRAM: откройте своего бота и отправьте /start " + get_pairing_code() + "\nНе передавайте этот код другим.\n")
     print("Bot monitoring started. Для остановки нажмите Ctrl+C.\n")
+    start_research_backfill()
     offset = int(get_meta("tg_offset", "0"))
     next_poll = 0
     next_btc_poll = time.monotonic() + 20

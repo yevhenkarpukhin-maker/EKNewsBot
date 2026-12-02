@@ -1,0 +1,82 @@
+name: Publish EK News Bot release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - VERSION
+      - news_bot.py
+      - impact_engine.py
+      - updater.py
+      - test_news_bot.py
+      - package_release.py
+      - install_once.sh
+      - README_RU.md
+      - historical_events.csv
+      - source_catalog.csv
+      - .env.example
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ek-news-bot-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+      - name: Validate source and version
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in VERSION news_bot.py impact_engine.py updater.py test_news_bot.py package_release.py; do test -f "$f" || { echo "Missing $f"; exit 1; }; done
+          VERSION="$(cat VERSION)"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid VERSION"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          test ! -f .env || { echo 'Private .env must never be committed'; exit 1; }
+          test ! -f market_news.sqlite3 || { echo 'Private database must never be committed'; exit 1; }
+      - name: Run offline tests
+        run: python3 test_news_bot.py
+      - name: Create release assets
+        run: python3 package_release.py
+      - name: Verify release checksums and contents
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, zipfile
+          from pathlib import Path
+          a=Path('release_assets/ek_news_bot_update.zip')
+          m=json.loads(Path('release_assets/manifest.json').read_text())
+          assert m['version']==Path('VERSION').read_text().strip()
+          assert m['sha256']==hashlib.sha256(a.read_bytes()).hexdigest()
+          with zipfile.ZipFile(a) as z:
+              assert '.env' not in z.namelist()
+              assert 'market_news.sqlite3' not in z.namelist()
+          print("Verified:",m['version'])
+          PY
+      - name: Publish immutable versioned GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="v${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists. Bump VERSION to publish a new one."
+            exit 0
+          fi
+          gh release create "$TAG" release_assets/manifest.json release_assets/ek_news_bot_update.zip \
+            --title "EK News Bot $TAG" \
+            --notes "Checked release from GitHub Actions. The bot updater downloads and verifies this version." \
+            --latest \
+            --target "$GITHUB_SHA"

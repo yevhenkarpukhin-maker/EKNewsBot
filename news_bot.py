@@ -39,7 +39,7 @@ try:
 except ZoneInfoNotFoundError:
     # Older system timezone databases retain the historical spelling.
     KYIV = ZoneInfo("Europe/Kiev")
-USER_AGENT = "MarketNewsRadar/5.0.2 (+personal RSS reader; respects robots and usage terms)"
+USER_AGENT = "MarketNewsRadar/5.1.0 (+personal RSS reader; respects robots and usage terms)"
 LOG = logging.getLogger("market-news")
 
 
@@ -950,6 +950,7 @@ def status_text():
             f"Бесплатная статистика: /macrofree; календарь: /nextmacro\n"
             f"Живые макрособытия: /macroevents; последний отчёт: /macroresult\n"
             f"Ранние признаки и фон: /radar; обсуждения: /radarsources\n"
+            f"Автонастройка радара: /radarmode; диагностика: /radarhealth\n"
             f"Радар последний замер: {kyiv_time(get_meta('radar_last_check'))}\n"
             + ("Ленты с ошибками: " + ", ".join(x[0] for x in errors) if errors else ""))
 
@@ -1231,7 +1232,7 @@ def start_radar_cycle(fetch_communities=False):
                 state,note=impact.radar_snapshot(DB_PATH,market,context,moment)
                 impact.radar_resolve(DB_PATH,market,moment)
                 set_meta("radar_last_check",iso(moment))
-                if state in ("early_down","early_up","move_down","move_up") and (
+                if state in ("early_down","early_up","pressure_down","pressure_up","move_down","move_up") and (
                         get_meta("paused","0")!="1" and paired_chat()):
                     due=impact.radar_should_alert(DB_PATH,moment)
                     if due:
@@ -1263,6 +1264,21 @@ def radarsources_text():
 
 def radarhistory_text():
     return impact.radar_research_text(DB_PATH)
+
+
+def radarmode_text(arg=""):
+    choice=(arg or "").strip().lower()
+    if not choice:
+        return impact.radar_settings_text(DB_PATH)
+    if choice not in impact.RADAR_MODES:
+        return "Укажи режим: /radarmode auto, /radarmode quiet или /radarmode sensitive."
+    impact.radar_set_mode(DB_PATH,choice)
+    return "✅ Настройки сохранены.\n"+impact.radar_settings_text(DB_PATH)
+
+
+def radarhealth_text():
+    return impact.radar_health_text(DB_PATH)
+
 
 
 def macroevents_text():
@@ -1324,7 +1340,7 @@ def handle_message(message):
         txt = ("Команды: /status — состояние; /recent — последние события; "
                "/trace НОМЕР — источники; /btc НОМЕР — изменение BTC; "
                "/forecast НОМЕР — сценарий и исторические аналоги; /signal НОМЕР — строгий фильтр LONG/SHORT; /stats — проверка сценариев; "
-               "/sources — ленты; /feederrors — ошибки лент; /history — исследование BTC; /macrofree — бесплатная статистика BTC; /nextmacro — будущие CPI/NFP/PPI; /macroevents — живой календарь; /macroresult — отчёт свечей; /radar — рыночный фон; /radarsources — источники обсуждений; /checksocial — повторная проверка лент; /radarhistory — проверка предупреждений; /macro — факт против консенсуса; /importmacro — импорт локальных данных; /backfill — дозагрузить историю; /test — тест; /pause — пауза; /resume — возобновить; "
+               "/sources — ленты; /feederrors — ошибки лент; /history — исследование BTC; /macrofree — бесплатная статистика BTC; /nextmacro — будущие CPI/NFP/PPI; /macroevents — живой календарь; /macroresult — отчёт свечей; /radar — рыночный фон; /radarsources — источники обсуждений; /checksocial — повторная проверка лент; /radarhistory — проверка предупреждений; /radarmode — чувствительность; /radarhealth — диагностика; /macro — факт против консенсуса; /importmacro — импорт локальных данных; /backfill — дозагрузить историю; /test — тест; /pause — пауза; /resume — возобновить; "
                "/setrepo ВЛАДЕЛЕЦ/РЕПО — задать источник обновлений; /checkupdate — проверить; "
                "/update — установить проверенный выпуск и перезапустить. "
                "Все даты и время — Киев. Это мониторинг, не торговые сигналы.")
@@ -1394,6 +1410,10 @@ def handle_message(message):
             txt = "Радар уже выполняет проверку. Затем откройте /radarsources."
     elif command == "/radarhistory":
         txt = radarhistory_text()
+    elif command == "/radarmode":
+        txt = radarmode_text(args[0] if args else "")
+    elif command == "/radarhealth":
+        txt = radarhealth_text()
     elif command == "/macrolive":
         txt = macrolive_text()
     elif command == "/tesync":

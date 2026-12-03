@@ -22,6 +22,68 @@ ATOM = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Trump announc
 
 def main():
     assertions = 0
+    # v5.1: self-adjusting, persistent research monitor -- offline fixtures.
+    with tempfile.TemporaryDirectory() as tmp:
+        db=Path(tmp)/"stable_settings.db"
+        clock=dt.datetime(2026,12,3,14,0,10,tzinfo=dt.timezone.utc)
+        assert impact.radar_get_mode(db)=="auto"; assertions+=1
+        assert impact.radar_set_mode(db,"quiet")=="quiet"; assertions+=1
+        assert impact.radar_get_mode(db)=="quiet"; assertions+=1
+        try:
+            impact.radar_set_mode(db,"aggressive; DELETE FROM radar_alerts")
+            raise AssertionError("Unvalidated mode was allowed")
+        except ValueError:
+            assertions+=1
+        assert impact.radar_get_mode(db)=="quiet"; assertions+=1
+        impact.radar_set_mode(db,"auto")
+        assert "Автоматическая" in impact.radar_settings_text(db); assertions+=1
+
+        # 1m closed bars: quiet BTC, 3 unusually busy minutes,
+        # seller-initiated quote volume increases while price stays flat.
+        base=int(clock.timestamp())//60
+        candles=[]
+        for step in range(-90,0):
+            ratio=4.5 if step>=-3 else 1.0
+            share=.20 if step>=-3 else .50
+            candle_volume=100.0*ratio
+            candles.append(((base+step)*60000,100.0,candle_volume,
+                            candle_volume*share))
+        observed=dict(price=100.0,change5=0.0,change15=0.0,
+                      volume_ratio=2.0,buy_share=.20,closed=candles)
+        empty=dict(news_score=0.,news_sources=0,disc_score=0,evidence=[])
+        pressure=impact.radar_pressure_metrics(observed)
+        assert pressure is not None and pressure["volume3_ratio"]>=4.4; assertions+=1
+        assert pressure["buy3_share"]==.20 and pressure["sustained"]==3; assertions+=1
+        assert impact.radar_decide(observed,empty)[0]=="pressure_down"; assertions+=1
+        assert impact.radar_decide(observed,empty,"quiet")[0]=="pressure_down"; assertions+=1
+        upbars=[(ts,close,vol,vol*(.8 if i>=87 else .5))
+                for i,(ts,close,vol,buy) in enumerate(candles)]
+        upmarket=dict(observed,closed=upbars,buy_share=.8)
+        assert impact.radar_decide(upmarket,empty)[0]=="pressure_up"; assertions+=1
+        # Price already moved; cannot claim this as a pre-move observation.
+        moved=dict(observed,change5=-.61,change15=-1.1)
+        assert impact.radar_decide(moved,empty)[0]=="move_down"; assertions+=1
+        # Null/too short candle history must not become an arbitrary direction.
+        short=dict(observed,closed=candles[-5:])
+        assert impact.radar_pressure_state(short,empty) is None; assertions+=1
+        impact.radar_snapshot(db,observed,empty,clock)
+        assert impact.radar_should_alert(db,clock) is None; assertions+=1
+        second=clock+dt.timedelta(seconds=95)
+        impact.radar_snapshot(db,observed,empty,second)
+        assert impact.radar_should_alert(db,second)=="pressure_down"; assertions+=1
+        assert "давление продавцов" in impact.radar_text(db,second).lower(); assertions+=1
+        impact.radar_alert_ack(db,"pressure_down","Исследовательское предупреждение",
+                               100.0,second)
+        assert impact.radar_should_alert(db,second) is None; assertions+=1
+        assert "pressure_down" in impact.radar_health_text(db,second); assertions+=1
+        impact.radar_set_mode(db,"sensitive")
+        assert impact.radar_get_mode(db)=="sensitive"; assertions+=1
+        # Restart simulation: settings survive reopening file-based SQLite.
+        with sqlite3.connect(db) as check:
+            mode=check.execute("SELECT value FROM radar_settings WHERE key='mode'").fetchone()
+        assert mode==("sensitive",); assertions+=1
+        impact.radar_set_mode(db,"auto")
+
     # v5.0.2 Mastodon: RSS can be empty/invalid while public API is usable.
     empty_feed=b'<rss version="2.0"><channel><title>No recent posts</title></channel></rss>'
     tag_payload=[{

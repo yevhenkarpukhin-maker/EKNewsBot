@@ -1300,6 +1300,8 @@ RADAR_KIND = {
     "mixed": "Факторы противоречат друг другу",
     "quiet": "Нет согласованного изменения фона",
     "offline": "Биржевые данные недоступны или устарели",
+    "pressure_down": "Повышенное давление продавцов — цена ещё не совершила сильного движения",
+    "pressure_up": "Повышенное давление покупателей — цена ещё не совершила сильного движения",
 }
 
 def radar_init_db(conn):
@@ -1495,7 +1497,7 @@ def radar_context(db_path, now=None):
                 disc_sources=len(social_names),feeds=feeds,
                 macro_soon=macro_upcoming)
 
-def radar_decide(market,context):
+def radar_decide(market,context,mode='auto'):
     """Visible rule labels; empirically UNVALIDATED. Never assign trade odds."""
     if market is None:
         return "offline", "Нет свежих закрытых минутных свечей Binance."
@@ -1525,15 +1527,20 @@ def radar_decide(market,context):
         return "early_down","Негативные факты и преобладание агрессивных продаж в закрытых свечах; сильного ценового движения пока нет."
     if buy_alignment or extra_up:
         return "early_up","Позитивные факты и преобладание агрессивных покупок в закрытых свечах; сильного ценового движения пока нет."
+    pressure=radar_pressure_state(market,context,mode)
+    if pressure is not None:
+        return pressure
     if independent>=2 and abs(news)<.7:
         return "mixed","Подтверждённые новости разнонаправленные."
     return "quiet","Совпадения независимых признаков раннего изменения пока нет."
 
 def radar_snapshot(db_path, market, context, now=None):
     now=_live_now(now)
-    state,note=radar_decide(market,context)
+    mode=radar_get_mode(db_path)
+    state,note=radar_decide(market,context,mode)
     with sqlite3.connect(db_path,timeout=20) as conn:
         radar_init_db(conn)
+        radar_settings_init(conn)
         conn.execute(
             "INSERT INTO radar_snapshots "
             "(observed_utc,state,price,change5,change15,volume_ratio,buy_share,"
@@ -1546,6 +1553,17 @@ def radar_snapshot(db_path, market, context, now=None):
              market['buy_share'] if market else None,
              context['news_score'],context['news_sources'],context['disc_score'],
              json.dumps(context['evidence'],ensure_ascii=False),note))
+        metrics=radar_pressure_metrics(market)
+        if metrics:
+            conn.execute(
+                "INSERT OR REPLACE INTO radar_pressure_metrics("
+                "observed_utc,volume3_ratio,buy3_share,buy_baseline,"
+                "price3_pct,price_gate,mode) VALUES(?,?,?,?,?,?,?)",
+                (now.isoformat(),metrics["volume3_ratio"],metrics["buy3_share"],
+                 metrics["buy_baseline"],metrics["price3_pct"],
+                 metrics["price_gate"],mode))
+            conn.execute("DELETE FROM radar_pressure_metrics WHERE observed_utc<?",
+                         ((now-dt.timedelta(days=30)).isoformat(),))
         conn.execute(
             "DELETE FROM radar_snapshots WHERE observed_utc<?",
             ((now-dt.timedelta(days=30)).isoformat(),))
@@ -1562,11 +1580,11 @@ def radar_should_alert(db_path, now=None):
         if not recent:
             return None
         when,state,price=recent[0]
-        if not price or state not in ("early_down","early_up","move_down","move_up"):
+        if not price or state not in ("early_down","early_up","pressure_down","pressure_up","move_down","move_up"):
             return None
         if (now-dt.datetime.fromisoformat(when)).total_seconds()>150:
             return None
-        if state.startswith("early"):
+        if state.startswith(("early","pressure")):
             if len(recent)<2 or recent[1][1]!=state:
                 return None
             gap=(dt.datetime.fromisoformat(recent[0][0])-
@@ -1577,13 +1595,13 @@ def radar_should_alert(db_path, now=None):
             "SELECT observed_utc FROM radar_alerts WHERE state=? "
             "ORDER BY id DESC LIMIT 1",(state,)).fetchone()
         if last and (now-dt.datetime.fromisoformat(last[0])).total_seconds() < (
-                2700 if state.startswith("early") else 1200):
+                RADAR_MODES[radar_get_mode(db_path)]["cooldown"] if state.startswith("pressure") else 2700 if state.startswith("early") else 1200):
             return None
     return state
 
 def radar_alert_ack(db_path, state, description, price, now=None):
     now=_live_now(now)
-    if state not in ("early_down","early_up","move_down","move_up"):
+    if state not in ("early_down","early_up","pressure_down","pressure_up","move_down","move_up"):
         return
     with sqlite3.connect(db_path,timeout=20) as conn:
         radar_init_db(conn)
@@ -1668,7 +1686,17 @@ def radar_text(db_path, now=None):
         parts.append("Обсуждения: оценка {} (доступных лент {}/{}; "
                      "выборка не представляет весь рынок)."
                      .format(community,active,total))
+    parts.append("Режим наблюдений: "+radar_get_mode(db_path))
     parts.append("Почему: "+note)
+    with sqlite3.connect(db_path,timeout=15) as conn:
+        radar_settings_init(conn)
+        metrics=conn.execute(
+            "SELECT volume3_ratio,buy3_share,buy_baseline,price3_pct "
+            "FROM radar_pressure_metrics WHERE observed_utc=?",(seen,)).fetchone()
+    if metrics:
+        vr,bp,bbase,p3=metrics
+        parts.append("Поток 3м: объём {:.2f}×; покупки {:.0f}% (фон {:.0f}%); "
+                     "цена {:+.2f}%.".format(vr,bp*100,bbase*100,p3))
     try:
         examples=json.loads(evidence)
     except (ValueError,TypeError):
@@ -1737,3 +1765,140 @@ def radar_research_text(db_path):
                  "Для испытания понадобится отдельная будущая контрольная выборка.")
     return "\n".join(lines)
 
+
+
+
+# --- v5.1: persistent self-adjusting market-pressure research ---
+RADAR_MODES = {
+    "auto": {"volume": 1.75, "imbalance": .37, "cooldown": 2400},
+    "quiet": {"volume": 2.50, "imbalance": .30, "cooldown": 3600},
+    "sensitive": {"volume": 1.40, "imbalance": .40, "cooldown": 1800},
+}
+
+def radar_settings_init(conn):
+    """A new table avoids any disruptive migration of existing history."""
+    conn.execute("CREATE TABLE IF NOT EXISTS radar_settings("
+                 "key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS radar_pressure_metrics("
+                 "observed_utc TEXT PRIMARY KEY, volume3_ratio REAL NOT NULL,"
+                 " buy3_share REAL NOT NULL, buy_baseline REAL NOT NULL,"
+                 " price3_pct REAL NOT NULL, price_gate REAL NOT NULL,"
+                 " mode TEXT NOT NULL)")
+    
+def radar_get_mode(db_path):
+    with sqlite3.connect(db_path,timeout=15) as conn:
+        radar_settings_init(conn)
+        row=conn.execute("SELECT value FROM radar_settings WHERE key='mode'").fetchone()
+    return row[0] if row and row[0] in RADAR_MODES else "auto"
+
+def radar_set_mode(db_path,mode):
+    if mode not in RADAR_MODES:
+        raise ValueError("Допустимые режимы: auto, quiet, sensitive")
+    with sqlite3.connect(db_path,timeout=15) as conn:
+        radar_settings_init(conn)
+        conn.execute(
+            "INSERT INTO radar_settings(key,value) VALUES('mode',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",(mode,))
+    return mode
+
+def radar_pressure_metrics(market):
+    """Recomputes a live local baseline from 1m CLOSED Spot candles only."""
+    bars=market.get("closed",[]) if market else []
+    if len(bars)<76:
+        return None
+    recent=bars[-3:]
+    history=bars[-66:-6]  # past 60 closed minutes; excludes latest 6
+    if len(history)!=60 or any(history[i][0]-history[i-1][0]!=60000
+                               for i in range(1,len(history))):
+        return None
+    volume3=sum(x[2] for x in recent)
+    hist_volumes=[sum(x[2] for x in history[i:i+3]) for i in range(0,60,3)]
+    normal=statistics.median(hist_volumes)
+    if normal<=0 or volume3<=0:
+        return None
+    buy3=sum(x[3] for x in recent)/volume3
+    historical_buy=sum(x[3] for x in history)/sum(x[2] for x in history)
+    # Median absolute 1m return from prior closes, not the current impulse.
+    minute_moves=[abs((history[i][1]/history[i-1][1]-1)*100)
+                  for i in range(1,len(history))]
+    vol_base=statistics.median(minute_moves)
+    # Guard an otherwise tiny price threshold during quiet markets.
+    gate=max(.17,min(.45,vol_base*4))
+    price3=(recent[-1][1]/bars[-4][1]-1)*100
+    normal_minute=statistics.median(x[2] for x in history)
+    sustained=sum(x[2]>=1.1*normal_minute for x in recent)
+    return {"volume3_ratio":volume3/normal,
+            "buy3_share":buy3,"buy_baseline":historical_buy,
+            "price3_pct":price3,"price_gate":gate,
+            "sustained":sustained}
+
+def radar_pressure_state(market,context,mode="auto"):
+    """Observed order-flow pressure, NOT proven forward price prediction."""
+    metrics=radar_pressure_metrics(market)
+    if metrics is None:
+        return None
+    values=RADAR_MODES.get(mode,RADAR_MODES["auto"])
+    # Avoid early claims when price has already moved sharply.
+    if (abs(market["change5"])>=.45 or abs(market["change15"])>=.70 or
+            abs(metrics["price3_pct"])>=metrics["price_gate"]):
+        return None
+    ratio=metrics["volume3_ratio"]
+    if ratio<values["volume"] or metrics["sustained"]<2:
+        return None
+    buyer=metrics["buy3_share"]
+    baseline=metrics["buy_baseline"]
+    # A shared quote-volume denominator gives a precise measure, unlike
+    # exchange volume deltas summed from unrelated feeds.
+    if buyer<=values["imbalance"] and baseline-buyer>=.08 and context["news_score"]<1.7:
+        label="pressure_down"
+        actor="продавцов"
+    elif buyer>=1-values["imbalance"] and buyer-baseline>=.08 and context["news_score"]> -1.7:
+        label="pressure_up"
+        actor="покупателей"
+    else:
+        return None
+    note=("Необычная активность {} при ещё небольшом движении цены: "
+          "объём 3м {:.2f}× нормы 60м, доля агрессивных покупок {:.0f}% "
+          "(до этого {:.0f}%), изменение 3м {:+.2f}%. "
+          "Это наблюдение, не прогноз дальнейшей цены.").format(
+              actor,ratio,buyer*100,baseline*100,metrics["price3_pct"])
+    return label,note
+
+def radar_settings_text(db_path):
+    mode=radar_get_mode(db_path)
+    modes={"auto":"Автоматическая (по умолчанию)",
+           "quiet":"Более строгая (меньше предупреждений)",
+           "sensitive":"Более чувствительная (больше наблюдений)"}
+    return ("⚙️ Радар BTC — режим: "+modes[mode]+"\n"
+            "Объём сравнивается с предыдущими 60 минутами закрытых свечей; "
+            "ограничение на изменение цены учитывает текущую волатильность.\n"
+            "Управление: /radarmode auto | quiet | sensitive\n"
+            "Выбранный режим сохраняется на Mac после обновлений и перезапусков.\n"
+            "Это исследовательские эвристики, а не автоматический прогноз рынка.")
+
+def radar_health_text(db_path,now=None):
+    now=_live_now(now)
+    with sqlite3.connect(db_path,timeout=15) as conn:
+        radar_init_db(conn)
+        row=conn.execute("SELECT observed_utc,state,price FROM radar_snapshots "
+                         "ORDER BY id DESC LIMIT 1").fetchone()
+        alerts=conn.execute(
+            "SELECT state,COUNT(*) FROM radar_alerts WHERE observed_utc>=? "
+            "GROUP BY state",((now-dt.timedelta(days=7)).isoformat(),)).fetchall()
+        feeds=conn.execute("SELECT COUNT(*),SUM(CASE WHEN error IS NULL THEN 1 ELSE 0 END) "
+                           "FROM radar_feed_state").fetchone()
+    if not row:
+        fresh="не было измерений"
+    else:
+        age=(now-dt.datetime.fromisoformat(row[0])).total_seconds()
+        fresh=("актуально" if age<240 else
+               "⚠️ данные устарели: {} мин".format(round(age/60)))
+    counts=", ".join(f"{k}: {n}" for k,n in alerts) or "пока нет"
+    return ("🩺 Диагностика исследовательского радара\n"
+            "Режим: "+radar_get_mode(db_path)+"\n"
+            "Свечи и расчёт: "+fresh+"\n"
+            "Доступность источников обсуждений: {}/{}\n".format(
+                feeds[1] or 0,feeds[0] or 0)+
+            "Уведомления за 7 дней: "+counts+"\n"
+            "Проверить детали лент: /radarsources. "
+            "Дальнейшее направление цены не гарантируется.")

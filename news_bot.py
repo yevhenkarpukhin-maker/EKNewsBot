@@ -39,7 +39,7 @@ try:
 except ZoneInfoNotFoundError:
     # Older system timezone databases retain the historical spelling.
     KYIV = ZoneInfo("Europe/Kiev")
-USER_AGENT = "MarketNewsRadar/5.1.0 (+personal RSS reader; respects robots and usage terms)"
+USER_AGENT = "MarketNewsRadar/5.2.0 (+personal RSS reader; respects robots and usage terms)"
 LOG = logging.getLogger("market-news")
 
 
@@ -938,7 +938,7 @@ def status_text():
     btc_health = ("доступен, проверен " + kyiv_time(btc_last)) if btc_last else                  ("временно недоступен: " + get_meta("btc_error")) if get_meta("btc_error") else "нет замеров"
     update_repo = get_meta('update_repo', os.getenv('UPDATE_REPO', ''))
     return ("EK News Bot v" + updater.read_version() + "\n"
-            "Рассылка: только статистически подкреплённые направления LONG/SHORT; остальные новости сохраняются без уведомлений.\n"
+            "Рассылка: ранние признаки, фактическое движение BTC, макрособытия и выбранные важные новости. Прогноз направления не гарантирован.\n"
             f"Подключённых лент: {len(FEEDS)} | без текущей ошибки: {fresh}\n"
             f"Найденных групп новостей: {total}\n"
             f"Мониторинг: {'ПАУЗА' if get_meta('paused') == '1' else 'ВКЛ'}\n"
@@ -950,7 +950,7 @@ def status_text():
             f"Бесплатная статистика: /macrofree; календарь: /nextmacro\n"
             f"Живые макрособытия: /macroevents; последний отчёт: /macroresult\n"
             f"Ранние признаки и фон: /radar; обсуждения: /radarsources\n"
-            f"Автонастройка радара: /radarmode; диагностика: /radarhealth\n"
+            f"Автонастройка: /radarmode; диагностика: /radarhealth; обзор: /digest\n"
             f"Радар последний замер: {kyiv_time(get_meta('radar_last_check'))}\n"
             + ("Ленты с ошибками: " + ", ".join(x[0] for x in errors) if errors else ""))
 
@@ -1232,18 +1232,21 @@ def start_radar_cycle(fetch_communities=False):
                 state,note=impact.radar_snapshot(DB_PATH,market,context,moment)
                 impact.radar_resolve(DB_PATH,market,moment)
                 set_meta("radar_last_check",iso(moment))
+                alerted=False
                 if state in ("early_down","early_up","pressure_down","pressure_up","move_down","move_up") and (
                         get_meta("paused","0")!="1" and paired_chat()):
                     due=impact.radar_should_alert(DB_PATH,moment)
                     if due:
-                        msg=impact.radar_text(DB_PATH,moment)
+                        msg=impact.radar_text(DB_PATH,moment,translate=translate_headline)
                         try:
                             result=send_message(paired_chat(),msg)
                             if result.get("ok") is True:
                                 impact.radar_alert_ack(
                                     DB_PATH,due,msg,market["price"],moment)
+                                alerted=True
                         except Exception:
                             LOG.warning("Сбой отправки уведомления радара (детали скрыты)")
+                maybe_send_digest(moment,already_alerted=alerted)
                 set_meta("radar_worker_error","")
             except Exception:
                 set_meta("radar_worker_error","Ошибка обработки радара. /radarsources")
@@ -1255,7 +1258,74 @@ def start_radar_cycle(fetch_communities=False):
 
 
 def radar_text():
-    return impact.radar_text(DB_PATH)
+    return impact.radar_text(DB_PATH,translate=translate_headline)
+
+
+def digest_settings_text(arg=""):
+    choice=(arg or "").strip().lower()
+    valid={"off":"выключен","30":"каждые 30 минут",
+           "60":"каждые 60 минут","120":"каждые 120 минут"}
+    if choice and choice not in valid:
+        return "Период обзора: /digest off | 30 | 60 | 120"
+    if choice:
+        set_meta("radar_digest_interval",choice)
+        # Reset the timer when changing cadence; avoid an immediate old report.
+        set_meta("radar_digest_last",iso(now_utc()))
+    selected=get_meta("radar_digest_interval","60")
+    return ("📰 Автоматический обзор BTC: "+valid.get(selected,valid["60"])+
+            "\nФормат: цена, объёмы, причины предупреждений, "
+            "конкретные новости и обсуждения, ближайший макрорелиз.\n"
+            "Установить: /digest off | 30 | 60 | 120\n"
+            "Настройка сохраняется после обновлений.")
+
+
+def _digest_due(minutes, last_stamp, now):
+    """Pure check: do not send overlapping digests after restart."""
+    if minutes not in (30,60,120):
+        return False
+    if not last_stamp:
+        return False
+    try:
+        past=dt.datetime.fromisoformat(last_stamp.replace("Z","+00:00"))
+        if past.tzinfo is None:
+            return False
+    except (TypeError,ValueError):
+        return False
+    return (now-past).total_seconds() >= minutes*60
+
+
+def maybe_send_digest(moment, already_alerted=False):
+    setting=get_meta("radar_digest_interval","60")
+    if setting=="off":
+        return
+    try:
+        minutes=int(setting)
+    except ValueError:
+        minutes=60
+    if minutes not in (30,60,120):
+        minutes=60
+    last=get_meta("radar_digest_last")
+    if not last:
+        # New installation: schedule first report after a full interval.
+        set_meta("radar_digest_last",iso(moment))
+        return
+    if get_meta("paused","0")=="1" or not paired_chat():
+        return
+    if already_alerted:
+        set_meta("radar_digest_last",iso(moment))
+        return
+    if not _digest_due(minutes,last,moment):
+        return
+    try:
+        msg="📰 ПЛАНОВЫЙ ОБЗОР BTC\n\n"+impact.radar_text(DB_PATH,moment,translate=translate_headline)
+        response=send_message(paired_chat(),msg)
+        if response.get("ok") is True:
+            set_meta("radar_digest_last",iso(moment))
+    except Exception:
+        LOG.warning("Не удалось отправить плановый обзор BTC")
+
+
+
 
 
 def radarsources_text():
@@ -1340,7 +1410,7 @@ def handle_message(message):
         txt = ("Команды: /status — состояние; /recent — последние события; "
                "/trace НОМЕР — источники; /btc НОМЕР — изменение BTC; "
                "/forecast НОМЕР — сценарий и исторические аналоги; /signal НОМЕР — строгий фильтр LONG/SHORT; /stats — проверка сценариев; "
-               "/sources — ленты; /feederrors — ошибки лент; /history — исследование BTC; /macrofree — бесплатная статистика BTC; /nextmacro — будущие CPI/NFP/PPI; /macroevents — живой календарь; /macroresult — отчёт свечей; /radar — рыночный фон; /radarsources — источники обсуждений; /checksocial — повторная проверка лент; /radarhistory — проверка предупреждений; /radarmode — чувствительность; /radarhealth — диагностика; /macro — факт против консенсуса; /importmacro — импорт локальных данных; /backfill — дозагрузить историю; /test — тест; /pause — пауза; /resume — возобновить; "
+               "/sources — ленты; /feederrors — ошибки лент; /history — исследование BTC; /macrofree — бесплатная статистика BTC; /nextmacro — будущие CPI/NFP/PPI; /macroevents — живой календарь; /macroresult — отчёт свечей; /radar — рыночный фон; /radarsources — источники обсуждений; /checksocial — повторная проверка лент; /radarhistory — проверка предупреждений; /radarmode — чувствительность; /radarhealth — диагностика; /digest — периодический обзор; /brief — подробная сводка; /macro — факт против консенсуса; /importmacro — импорт локальных данных; /backfill — дозагрузить историю; /test — тест; /pause — пауза; /resume — возобновить; "
                "/setrepo ВЛАДЕЛЕЦ/РЕПО — задать источник обновлений; /checkupdate — проверить; "
                "/update — установить проверенный выпуск и перезапустить. "
                "Все даты и время — Киев. Это мониторинг, не торговые сигналы.")
@@ -1390,7 +1460,7 @@ def handle_message(message):
         txt = macroevents_text()
     elif command == "/macroresult":
         txt = macroresult_text()
-    elif command in ("/radar","/pulse"):
+    elif command in ("/radar","/pulse","/brief"):
         txt = radar_text()
     elif command == "/radarsources":
         txt = radarsources_text()
@@ -1414,6 +1484,8 @@ def handle_message(message):
         txt = radarmode_text(args[0] if args else "")
     elif command == "/radarhealth":
         txt = radarhealth_text()
+    elif command == "/digest":
+        txt = digest_settings_text(args[0] if args else "")
     elif command == "/macrolive":
         txt = macrolive_text()
     elif command == "/tesync":

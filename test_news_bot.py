@@ -22,6 +22,46 @@ ATOM = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Trump announc
 
 def main():
     assertions = 0
+    # v5.2: readable report uses ONLY persisted observed values.
+    with tempfile.TemporaryDirectory() as work:
+        db=Path(work)/"readable.sqlite3"
+        moment=dt.datetime(2026,12,3,15,30,tzinfo=dt.timezone.utc)
+        with sqlite3.connect(db) as conn:
+            impact.radar_init_db(conn)
+            impact.live_macro_init(conn)
+            conn.execute("""CREATE TABLE stories (
+                id INTEGER PRIMARY KEY, title TEXT,source TEXT,source_kind TEXT,
+                published TEXT,first_seen TEXT,link TEXT)""")
+            pub=(moment-dt.timedelta(minutes=12)).isoformat()
+            seen=(moment-dt.timedelta(minutes=11)).isoformat()
+            conn.execute("INSERT INTO stories VALUES(?,?,?,?,?,?,?)",
+                (1,'Federal Reserve discusses rates','Federal Reserve',
+                 'primary',pub,seen,'https://www.federalreserve.gov/'))
+        impact.radar_store_discussions(db,'Hacker News Bitcoin',[
+            {"title":"Bitcoin bearish selloff","published":pub,
+             "link":"https://news.ycombinator.com/item?id=12345"}
+        ],moment)
+        sample=dict(price=52000.0,change5=-.60,change15=.40,
+                    volume_ratio=2.45,buy_share=.28,closed=[])
+        context=dict(news_score=0,news_sources=0,disc_score=-1,evidence=[])
+        impact.radar_snapshot(db,sample,context,moment)
+        report=impact.radar_text(db,moment)
+        assert "ЦЕНА УЖЕ ПАДАЕТ" in report; assertions+=1
+        assert "5 минут: -0.60% | 15 минут: +0.40%" in report; assertions+=1
+        assert "Направления 5м и 15м расходятся" in report; assertions+=1
+        assert "📰 НОВОСТИ ЗА 90 МИНУТ" in report; assertions+=1
+        assert "Federal Reserve" in report and "https://www.federalreserve.gov/" in report; assertions+=1
+        assert "💬 ОБСУЖДЕНИЯ" in report and "Проверка исходов" in report; assertions+=1
+        assert "не предупреждение ДО падения" in report; assertions+=1
+        assert len(report)<3900; assertions+=1
+        assert "Данные устарели" not in report; assertions+=1
+        old=impact.radar_text(db,moment+dt.timedelta(minutes=8))
+        assert "Замер устарел" in old; assertions+=1
+        assert n._digest_due(60,moment.isoformat(),moment+dt.timedelta(minutes=59)) is False; assertions+=1
+        assert n._digest_due(60,moment.isoformat(),moment+dt.timedelta(minutes=61)) is True; assertions+=1
+        assert n._digest_due(60,None,moment) is False; assertions+=1
+        assert n._digest_due(13,moment.isoformat(),moment+dt.timedelta(hours=1)) is False; assertions+=1
+
     # v5.1: self-adjusting, persistent research monitor -- offline fixtures.
     with tempfile.TemporaryDirectory() as tmp:
         db=Path(tmp)/"stable_settings.db"

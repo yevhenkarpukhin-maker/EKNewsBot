@@ -1653,60 +1653,167 @@ def context_feed_state(db_path):
             "SELECT source,checked_utc,success_utc,error FROM radar_feed_state"
         ).fetchall()
 
-def radar_text(db_path, now=None):
+def _report_clock(value):
+    """Timezone aware Kyiv clock, no guessed publication or event times."""
+    try:
+        return dt.datetime.fromisoformat(str(value).replace("Z","+00:00")).astimezone(
+            ZoneInfo("Europe/Kyiv")).strftime("%H:%M")
+    except (TypeError,ValueError):
+        return "время неизвестно"
+
+
+def _report_news(db_path, now):
+    """Observed headlines only. Classifications are not factual causal claims."""
+    since=(now-dt.timedelta(minutes=90)).isoformat()
+    with sqlite3.connect(db_path,timeout=15) as conn:
+        rows=conn.execute(
+            "SELECT title,source,source_kind,published,first_seen,link "
+            "FROM stories WHERE first_seen>=? ORDER BY first_seen DESC LIMIT 120",
+            (since,)).fetchall()
+    selected=[]
+    usable=0
+    unique=set()
+    for title,source,kind,published,seen,link in rows:
+        direction=None
+        try:
+            age=(dt.datetime.fromisoformat(seen)-
+                 dt.datetime.fromisoformat(published)).total_seconds() if published else None
+            candidate=scenario(title)
+            if (age is not None and -120<=age<=1500
+                and candidate.direction in ("up","down") and not candidate.uncertain
+                and candidate.tag not in ("unclassified","commentary","crypto_wallet_transfer")):
+                direction=candidate.direction
+                usable+=1
+        except (TypeError,ValueError):
+            pass
+        key=(source,str(title).lower()[:72])
+        if key in unique:
+            continue
+        unique.add(key)
+        if direction and len(selected)<2:
+            selected.append((title,source,seen,link,direction))
+    # When no plausible catalyst is found, explicitly show recent unclassified
+    # items as CONTEXT, not as reasons for a change in BTC.
+    if not selected:
+        selected=[(title,source,seen,link,None)
+                  for title,source,kind,published,seen,link in rows[:2]]
+    return len(rows),usable,selected
+
+
+def radar_text(db_path, now=None, translate=None):
+    """Human-readable Telegram report. No invented catalysts, targets or odds."""
     now=_live_now(now)
     row=radar_latest(db_path)
     if not row:
-        return "Радар ещё не собрал первый снимок. Проверь /radarsources."
+        return "📡 BTC: нет измерений. Проверь /radarhealth."
     seen,state,price,r5,r15,vol,buy,news,sources,community,evidence,note=row
-    age=(now-dt.datetime.fromisoformat(seen)).total_seconds()
-    time_kyiv=dt.datetime.fromisoformat(seen).astimezone(
-        ZoneInfo("Europe/Kyiv")).strftime("%d.%m.%Y %H:%M:%S")
-    parts=[f"📡 BTC/USDT — рыночный контекст, {time_kyiv} (Киев)",
-           "Состояние: "+RADAR_KIND.get(state,state)]
+    stamp=dt.datetime.fromisoformat(seen)
+    age=(now-stamp).total_seconds()
+    kyiv=stamp.astimezone(ZoneInfo("Europe/Kyiv")).strftime("%d.%m.%Y %H:%M")
+    names={
+        "early_down":"⚠️ РАННИЕ ПРИЗНАКИ СЛАБОСТИ",
+        "early_up":"⚠️ РАННИЕ ПРИЗНАКИ СИЛЫ",
+        "pressure_down":"⚠️ ПРОДАВЦЫ АКТИВНЕЕ — РАННЕЕ НАБЛЮДЕНИЕ",
+        "pressure_up":"⚠️ ПОКУПАТЕЛИ АКТИВНЕЕ — РАННЕЕ НАБЛЮДЕНИЕ",
+        "move_down":"🔻 ЦЕНА УЖЕ ПАДАЕТ",
+        "move_up":"🔺 ЦЕНА УЖЕ РАСТЁТ",
+        "mixed":"↔️ СИГНАЛЫ ПРОТИВОРЕЧИВЫ",
+        "quiet":"⏸ НЕТ СОГЛАСОВАННЫХ РАННИХ ПРИЗНАКОВ",
+        "offline":"❔ ДАННЫЕ ЦЕНЫ НЕДОСТУПНЫ",
+    }
+    lines=["📊 BTC/USDT | "+kyiv+" Киев",
+           names.get(state,state)]
     if age>300:
-        parts.append("⚠️ Данные устарели (>5 минут). Это не текущий контекст.")
+        lines.append("⚠️ Замер устарел на {} мин. Это НЕ текущие цены.".format(
+            max(1,round(age/60))))
     if price is not None:
-        parts.extend([
-            "Binance Spot: {:,.2f} USDT | 5м {:+.2f}% | 15м {:+.2f}%".format(price,r5,r15),
-            "Объём 5м: {:.2f}× обычного; агрессивные покупки: {:.0f}%".format(
-                vol,100*buy)])
+        lines.extend([
+            "",
+            "💰 Цена Binance Spot: {:,.2f} USDT".format(price),
+            "5 минут: {:+.2f}% | 15 минут: {:+.2f}%".format(r5,r15),
+            "Объём 5м: {:.2f}× привычного; покупки по рынку: {:.0f}% | "
+            "продажи: {:.0f}%".format(vol,buy*100,(1-buy)*100)
+        ])
+        if r5*r15<0:
+            lines.append("⚠️ Направления 5м и 15м расходятся: возможен отскок/коррекция, разворот не подтверждён.")
     else:
-        parts.append("Binance Spot: нет свежих данных.")
-    parts.append("Новостной фон: {:.1f} усл. балла; источников с направленными свежими фактами: {}."
-                 .format(news,sources))
-    feed_rows=context_feed_state(db_path)
-    active=sum(bool(r[2] and not r[3] and (
-        now-dt.datetime.fromisoformat(r[1])).total_seconds()<=2400)
-        for r in feed_rows)
-    total=len(RADAR_DISCUSSION_FEEDS)
-    if active==0:
-        parts.append("Обсуждения: данных нет — 0 не означает нейтральный фон.")
-    else:
-        parts.append("Обсуждения: оценка {} (доступных лент {}/{}; "
-                     "выборка не представляет весь рынок)."
-                     .format(community,active,total))
-    parts.append("Режим наблюдений: "+radar_get_mode(db_path))
-    parts.append("Почему: "+note)
+        lines.append("Binance: свежих котировок нет; направление не определяется.")
     with sqlite3.connect(db_path,timeout=15) as conn:
         radar_settings_init(conn)
         metrics=conn.execute(
             "SELECT volume3_ratio,buy3_share,buy_baseline,price3_pct "
             "FROM radar_pressure_metrics WHERE observed_utc=?",(seen,)).fetchone()
-    if metrics:
-        vr,bp,bbase,p3=metrics
-        parts.append("Поток 3м: объём {:.2f}×; покупки {:.0f}% (фон {:.0f}%); "
-                     "цена {:+.2f}%.".format(vr,bp*100,bbase*100,p3))
-    try:
-        examples=json.loads(evidence)
-    except (ValueError,TypeError):
-        examples=[]
-    if examples:
-        parts.append("Факторы: "+"; ".join(examples[:2]))
-    parts.append(
-        "Правила исследовательские, не откалиброваны на исторических исходах. "
-        "Ни раннее предупреждение, ни падение цены не дают прогноза или команды LONG/SHORT.")
-    return "\n".join(parts)[:3600]
+        discussions=conn.execute(
+            "SELECT title FROM radar_discussions WHERE published_utc>=? "
+            "ORDER BY published_utc DESC LIMIT 160",
+            ((now-dt.timedelta(minutes=90)).isoformat(),)).fetchall()
+        upcoming=conn.execute(
+            "SELECT kind,scheduled_utc FROM live_macro_events WHERE cancelled=0 "
+            "AND scheduled_utc>=? ORDER BY scheduled_utc LIMIT 1",
+            (now.isoformat(),)).fetchone()
+    if metrics is not None:
+        ratio,share,background,p3=metrics
+        lines.append("Поток 3м: объём {:.2f}×; покупки {:.0f}% (часовой фон {:.0f}%); "
+                     "цена {:+.2f}%.".format(ratio,share*100,background*100,p3))
+    lines.extend(["","🧭 ЧТО ОБНАРУЖЕНО"])
+    if state=="move_down":
+        trigger=("5м ≤ −0,55%" if r5<=-.55 else "15м ≤ −1%")
+        lines.append("Падение уже произошло; порог обнаружения: "+trigger+". Это не предупреждение ДО падения.")
+    elif state=="move_up":
+        trigger=("5м ≥ +0,55%" if r5>=.55 else "15м ≥ +1%")
+        lines.append("Рост уже произошёл; порог обнаружения: "+trigger+". Это не предупреждение ДО роста.")
+    elif state.startswith("pressure"):
+        lines.append("До сильного движения отмечено изменение объёма и баланса рыночных сделок.")
+    elif state.startswith("early"):
+        lines.append("Совпали свежий направленный новостной фон и рыночные факторы; нужны дополнительные наблюдения.")
+    elif state=="quiet":
+        lines.append("Критерии раннего уведомления пока не совпали. Это не означает, что рынок безопасен.")
+    elif state=="mixed":
+        lines.append("Доступные данные расходятся — однозначного направленного контекста нет.")
+    else:
+        lines.append("Оценка ограничена отсутствием свежих данных BTC.")
+    lines.append("Причина: "+note)
+    total,usable,headlines=_report_news(db_path,now)
+    lines.extend(["","📰 НОВОСТИ ЗА 90 МИНУТ: {} заголовков, {} прошли направленный фильтр.".format(
+        total,usable)])
+    if headlines:
+        lines.append("Последние источники (не доказанная причина движения):")
+        for title,source,published,link,direction in headlines[:2]:
+            marker=("🔻" if direction=="down" else "🔺" if direction=="up" else "•")
+            displayed=str(title).strip()
+            if callable(translate):
+                try:
+                    translated=translate(displayed)
+                    if isinstance(translated,str) and translated.strip():
+                        displayed=translated.strip()
+                except Exception:
+                    pass  # Translation errors cannot hide primary text.
+            item="{} {} | {} | {}".format(marker,str(source)[:38],
+                                          _report_clock(published),displayed[:125])
+            lines.append(item)
+            if isinstance(link,str) and link.startswith("https://"):
+                lines.append(link[:220])
+    else:
+        lines.append("За выбранный период новостей в локальной базе нет.")
+    # Count keyword matches only, never call this 'all users' sentiment.
+    pos=sum(radar_social_bias(x[0])>0 for x in discussions)
+    neg=sum(radar_social_bias(x[0])<0 for x in discussions)
+    available=sum(bool(r[2] and not r[3] and
+                       (now-dt.datetime.fromisoformat(r[1])).total_seconds()<=2400)
+                  for r in context_feed_state(db_path))
+    lines.extend(["","💬 ОБСУЖДЕНИЯ (выборка): {} сообщений; позитивных слов: {}, "
+                  "негативных: {}. Доступно лент: {}/{}.".format(
+                      len(discussions),pos,neg,available,len(RADAR_DISCUSSION_FEEDS))])
+    if len(discussions)==0:
+        lines.append("Данных обсуждений нет — ноль не означает нейтральное мнение рынка.")
+    if upcoming:
+        lines.append("🗓 Следующий BLS {}: {} Киев.".format(
+            upcoming[0],dt.datetime.fromisoformat(upcoming[1]).astimezone(
+                ZoneInfo("Europe/Kyiv")).strftime("%d.%m %H:%M")))
+    lines.extend(["","🔎 КАК ЧИТАТЬ: это измеренные признаки, а не прогноз с подтверждённой "
+                  "точностью и не команда LONG/SHORT. Проверка исходов: /radarhistory."])
+    return "\n".join(lines)[:3870]
+
 
 def radar_sources_text(db_path, now=None):
     now=_live_now(now)

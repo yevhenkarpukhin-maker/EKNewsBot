@@ -1407,7 +1407,7 @@ def radar_market(now=None, fetch=_history_fetch):
             close=float(candle[4])
             quote=float(candle[7])
             buyer=float(candle[10])
-            if min(close,quote,buyer)<=0 or buyer>quote*1.001:
+            if close<=0 or quote<=0 or buyer<0 or buyer>quote*1.001:
                 continue
             accepted.append((open_m,close,quote,buyer))
         except (TypeError,ValueError):

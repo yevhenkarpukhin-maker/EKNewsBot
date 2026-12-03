@@ -59,7 +59,7 @@ def main():
             close=100.0
             raw.append([m*60000,'100','101','99',str(close),'0',
                         m*60000+59999,str(quote),1,
-                        str(quote*.30),'0'])
+                        '0',str(quote*.30)])
         def price_fixture(url, limit, timeout):
             assert 'data-api.binance.vision' in url
             return json.dumps(raw).encode()

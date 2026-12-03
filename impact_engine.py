@@ -1666,10 +1666,13 @@ def _report_news(db_path, now):
     """Observed headlines only. Classifications are not factual causal claims."""
     since=(now-dt.timedelta(minutes=90)).isoformat()
     with sqlite3.connect(db_path,timeout=15) as conn:
-        rows=conn.execute(
-            "SELECT title,source,source_kind,published,first_seen,link "
-            "FROM stories WHERE first_seen>=? ORDER BY first_seen DESC LIMIT 120",
-            (since,)).fetchall()
+        try:
+            rows=conn.execute(
+                "SELECT title,source,source_kind,published,first_seen,link "
+                "FROM stories WHERE first_seen>=? ORDER BY first_seen DESC LIMIT 120",
+                (since,)).fetchall()
+        except sqlite3.OperationalError:
+            rows=[]  # Older partial database: report still shows actual BTC data.
     selected=[]
     usable=0
     unique=set()
@@ -1713,8 +1716,8 @@ def radar_text(db_path, now=None, translate=None):
     names={
         "early_down":"⚠️ РАННИЕ ПРИЗНАКИ СЛАБОСТИ",
         "early_up":"⚠️ РАННИЕ ПРИЗНАКИ СИЛЫ",
-        "pressure_down":"⚠️ ПРОДАВЦЫ АКТИВНЕЕ — РАННЕЕ НАБЛЮДЕНИЕ",
-        "pressure_up":"⚠️ ПОКУПАТЕЛИ АКТИВНЕЕ — РАННЕЕ НАБЛЮДЕНИЕ",
+        "pressure_down":"⚠️ ДАВЛЕНИЕ ПРОДАВЦОВ — РАННЕЕ НАБЛЮДЕНИЕ",
+        "pressure_up":"⚠️ ДАВЛЕНИЕ ПОКУПАТЕЛЕЙ — РАННЕЕ НАБЛЮДЕНИЕ",
         "move_down":"🔻 ЦЕНА УЖЕ ПАДАЕТ",
         "move_up":"🔺 ЦЕНА УЖЕ РАСТЁТ",
         "mixed":"↔️ СИГНАЛЫ ПРОТИВОРЕЧИВЫ",

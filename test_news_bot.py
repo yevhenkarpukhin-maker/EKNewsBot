@@ -249,7 +249,7 @@ def main():
         impact.radar_snapshot(path,market,context,at2)
         assert impact.radar_should_alert(path,at2)=='early_down'; assertions+=1
         text=impact.radar_text(path,at2)
-        assert 'Нарастание негативного' in text and 'НЕ' not in text[:50]; assertions+=1
+        assert 'РАННИЕ ПРИЗНАКИ СЛАБОСТИ' in text and '5 минут' in text; assertions+=1
         impact.radar_alert_ack(path,'early_down','Тест',market['price'],at2)
         assert impact.radar_should_alert(path,at2) is None; assertions+=1
         assert 'Предупреждений сохранено: 1' in impact.radar_research_text(path); assertions+=1

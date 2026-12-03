@@ -39,7 +39,7 @@ try:
 except ZoneInfoNotFoundError:
     # Older system timezone databases retain the historical spelling.
     KYIV = ZoneInfo("Europe/Kiev")
-USER_AGENT = "MarketNewsRadar/5.0.1 (+personal RSS reader; respects robots and usage terms)"
+USER_AGENT = "MarketNewsRadar/5.0.2 (+personal RSS reader; respects robots and usage terms)"
 LOG = logging.getLogger("market-news")
 
 
@@ -1136,24 +1136,68 @@ def _feed_failure_reason(exc):
     return "Ошибка ответа внешнего источника"
 
 
+def _mastodon_public_fallback(name):
+    """Official public Mastodon tag API, only if the instance allows anonymous access."""
+    tags={"Mastodon #Bitcoin":"bitcoin","Mastodon #Crypto":"crypto"}
+    tag=tags.get(name)
+    if tag is None:
+        raise ValueError("Неизвестный тег Mastodon")
+    url="https://mastodon.social/api/v1/timelines/tag/"+tag+"?limit=40"
+    result=json.loads(http_get(url,timeout=12).decode("utf-8"))
+    if not isinstance(result,list):
+        raise ValueError("Mastodon API: неожиданный формат")
+    entries=[]
+    for status in result:
+        if not isinstance(status,dict) or status.get("reblog") or status.get("sensitive"):
+            continue
+        if (status.get("account") or {}).get("bot") is True:
+            continue
+        body=text_only(str(status.get("content") or ""))
+        posted=parse_date(str(status.get("created_at") or ""))
+        link=status.get("url") or ""
+        if not body or not posted or not isinstance(link,str) or not link.startswith("https://"):
+            continue
+        # The tag qualifies the post as relevant; include it explicitly in
+        # the title so the shared relevance check sees text extracted from HTML.
+        entries.append({"title":tag.capitalize()+": "+body[:350],
+                        "link":link,"published":posted})
+    return entries
+
+
 def _fetch_discussion_source(item):
-    """Try official public RSS; HN has an independent free API fallback."""
-    name, url = item
+    """Fetch RSS first; Mastodon tag API or HN public API is a fallback."""
+    name,url=item
+    rss_empty=False
     try:
-        entries = parse_rss(http_get(url,timeout=11))
-        if not entries:
-            raise ValueError("Нет подходящих элементов RSS")
-        return name, entries, None
+        raw=http_get(url,timeout=11)
+        root=ET.fromstring(raw)
+        root_name=root.tag.rsplit("}",1)[-1].lower()
+        if root_name not in ("rss","rdf","feed"):
+            raise ValueError("Не RSS/Atom XML")
+        entries=parse_rss(raw)
+        if entries:
+            return name,entries,None
+        rss_empty=True
     except Exception as exc:
-        primary_reason = _feed_failure_reason(exc)
-    if name == "Hacker News Bitcoin":
+        primary_reason=_feed_failure_reason(exc)
+    else:
+        primary_reason="RSS без публикаций"
+    if name.startswith("Mastodon #"):
         try:
-            return name, _hn_algolia_fallback(), None
+            items=_mastodon_public_fallback(name)
+            return name,items,None  # zero real public posts ≠ provider outage
         except Exception as fallback_exc:
-            fallback_reason = _feed_failure_reason(fallback_exc)
-            return name, [], "RSS: {}; HN API: {}".format(
-                primary_reason, fallback_reason)
-    return name, [], primary_reason
+            if rss_empty:
+                return name,[],None  # legitimate empty RSS is still reachable
+            return name,[],f"RSS: {primary_reason}; Mastodon API: "+_feed_failure_reason(fallback_exc)
+    if name=="Hacker News Bitcoin":
+        try:
+            return name,_hn_algolia_fallback(),None
+        except Exception as fallback_exc:
+            return name,[],"RSS: {}; HN API: {}".format(
+                primary_reason,_feed_failure_reason(fallback_exc))
+    return name,[],None if rss_empty else primary_reason
+
 
 def _radar_social_refresh(now):
     with ThreadPoolExecutor(max_workers=3) as pool:

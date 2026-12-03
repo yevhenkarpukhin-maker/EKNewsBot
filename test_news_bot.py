@@ -22,6 +22,48 @@ ATOM = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Trump announc
 
 def main():
     assertions = 0
+    # v5.0.2 Mastodon: RSS can be empty/invalid while public API is usable.
+    empty_feed=b'<rss version="2.0"><channel><title>No recent posts</title></channel></rss>'
+    tag_payload=[{
+        "created_at":"2026-12-03T13:10:00Z",
+        "content":"<p>BTC bearish, sellers appear active</p>",
+        "url":"https://mastodon.social/@markets/114200",
+        "account":{"bot":False},
+        "sensitive":False,"reblog":None
+    },{
+        "created_at":"2026-12-03T13:09:00Z",
+        "content":"<p>bitcoin bullish guaranteed profits</p>",
+        "url":"https://mastodon.social/@spam/114201",
+        "account":{"bot":True},
+        "sensitive":False,"reblog":None
+    }]
+    def mastodon_fallback_fixture(url,timeout=11):
+        if url.endswith(".rss"): return empty_feed
+        if "/api/v1/timelines/tag/bitcoin" in url:
+            return json.dumps(tag_payload).encode("utf-8")
+        raise AssertionError("Unexpected URL from Mastodon fallback")
+    with patch.object(n,"http_get",side_effect=mastodon_fallback_fixture):
+        label,entries,error=n._fetch_discussion_source(
+            ("Mastodon #Bitcoin","https://mastodon.social/tags/bitcoin.rss"))
+        assert error is None and label=="Mastodon #Bitcoin" and len(entries)==1; assertions+=1
+        assert "bearish" in entries[0]["title"] and entries[0]["published"].endswith("+00:00"); assertions+=1
+        assert "https://mastodon.social/" in entries[0]["link"]; assertions+=1
+    # Legitimate RSS with zero items stays accessible even if API preview disabled.
+    def mastodon_empty_fixture(url,timeout=11):
+        if url.endswith(".rss"): return empty_feed
+        raise urllib.error.HTTPError(url,401,"Unauthorized",{},None)
+    with patch.object(n,"http_get",side_effect=mastodon_empty_fixture):
+        name,entries,error=n._fetch_discussion_source(
+            ("Mastodon #Crypto","https://mastodon.social/tags/crypto.rss"))
+        assert not entries and error is None; assertions+=1
+    # Two inaccessible channels report safe error categories, no fabricated posts.
+    def mastodon_unavailable_fixture(url,timeout=11):
+        raise urllib.error.HTTPError(url,403,"Forbidden",{},None)
+    with patch.object(n,"http_get",side_effect=mastodon_unavailable_fixture):
+        name,entries,error=n._fetch_discussion_source(
+            ("Mastodon #Bitcoin","https://mastodon.social/tags/bitcoin.rss"))
+        assert not entries and "Mastodon API: HTTP 403" in error; assertions+=1
+
     # v5.0.1: show concrete provider failure; HN public JSON fallback.
     def fake_social_http(url, timeout=11):
         if "hnrss.org" in url:

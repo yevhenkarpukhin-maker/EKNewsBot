@@ -1657,11 +1657,17 @@ def radar_text(db_path, now=None):
         parts.append("Binance Spot: нет свежих данных.")
     parts.append("Новостной фон: {:.1f} усл. балла; источников с направленными свежими фактами: {}."
                  .format(news,sources))
-    if not any(row[2] and not row[3] for row in context_feed_state(db_path)):
-        parts.append("Обсуждения: данные пока недоступны — 0 не означает нейтральный фон.")
+    feed_rows=context_feed_state(db_path)
+    active=sum(bool(r[2] and not r[3] and (
+        now-dt.datetime.fromisoformat(r[1])).total_seconds()<=2400)
+        for r in feed_rows)
+    total=len(RADAR_DISCUSSION_FEEDS)
+    if active==0:
+        parts.append("Обсуждения: данных нет — 0 не означает нейтральный фон.")
     else:
-        parts.append("Обсуждения: оценка {} (ограниченная выборка, не весь рынок)."
-                     .format(community))
+        parts.append("Обсуждения: оценка {} (доступных лент {}/{}; "
+                     "выборка не представляет весь рынок)."
+                     .format(community,active,total))
     parts.append("Почему: "+note)
     try:
         examples=json.loads(evidence)
@@ -1695,9 +1701,18 @@ def radar_sources_text(db_path, now=None):
         elif row[3]:
             lines.append(name+": ошибка последней загрузки — "+str(row[3])[:145])
         else:
-            lines.append(name+": работает, последняя проверка "+
-                         dt.datetime.fromisoformat(row[1]).astimezone(
-                            ZoneInfo("Europe/Kyiv")).strftime("%H:%M"))
+            with sqlite3.connect(db_path,timeout=15) as db:
+                count=db.execute(
+                    "SELECT COUNT(*) FROM radar_discussions WHERE source=? "
+                    "AND published_utc>=?",
+                    (name,(now-dt.timedelta(minutes=90)).isoformat())
+                ).fetchone()[0]
+            checked=dt.datetime.fromisoformat(row[1]).astimezone(
+                ZoneInfo("Europe/Kyiv")).strftime("%H:%M")
+            lines.append(name+": доступен (публикаций за 90м: {}), проверка {}"
+                         .format(count,checked))
+    lines.append("Баллы новостей считаются не по всем публикациям: нужны новые, "
+                 "однозначно направленные события, обнаруженные своевременно.")
     lines.append("Устаревшие/неполные источники не считаются подтверждением настроения всего рынка.")
     return "\n".join(lines)
 

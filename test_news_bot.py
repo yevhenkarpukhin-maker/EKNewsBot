@@ -5,6 +5,7 @@ import io
 import zipfile
 import hashlib
 import updater
+import urllib.error
 import os
 import sqlite3
 import tempfile
@@ -21,6 +22,35 @@ ATOM = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Trump announc
 
 def main():
     assertions = 0
+    # v5.0.1: show concrete provider failure; HN public JSON fallback.
+    def fake_social_http(url, timeout=11):
+        if "hnrss.org" in url:
+            raise urllib.error.HTTPError(url, 502, "Bad Gateway", {}, None)
+        if "hn.algolia.com" in url:
+            return json.dumps({"hits":[{
+                "objectID": "12345", "title": "Bitcoin bearish sentiment",
+                "created_at": "2026-12-03T12:00:00Z", "url":"https://example.org/story"
+            }]}).encode()
+        raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+    with patch.object(n, "http_get", side_effect=fake_social_http):
+        label, items, error=n._fetch_discussion_source(
+            ("Hacker News Bitcoin","https://hnrss.org/newest?q=bitcoin"))
+        assert label=="Hacker News Bitcoin" and len(items)==1 and error is None; assertions+=1
+        assert items[0]["link"]=="https://news.ycombinator.com/item?id=12345"; assertions+=1
+        label, items, error=n._fetch_discussion_source(
+            ("Mastodon #Bitcoin","https://mastodon.social/tags/bitcoin.rss"))
+        assert not items and "HTTP 403" in error; assertions+=1
+    with tempfile.TemporaryDirectory() as source_folder:
+        source_db=Path(source_folder)/"feeds.sqlite3"
+        with sqlite3.connect(source_db) as con:
+            impact.radar_init_db(con)
+            con.execute("CREATE TABLE stories(first_seen TEXT,source TEXT)")
+        impact.radar_store_discussions(
+            source_db,"Mastodon #Bitcoin",[],dt.datetime.now(dt.timezone.utc),
+            error="HTTP 403 (источник ограничил запросы)")
+        status=impact.radar_sources_text(source_db)
+        assert "HTTP 403" in status; assertions+=1
+
 
     # v5 context radar: completely offline, no API account or trade execution.
     with tempfile.TemporaryDirectory() as workdir:

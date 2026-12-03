@@ -1625,6 +1625,16 @@ def radar_latest(db_path):
            "FROM radar_snapshots ORDER BY id DESC LIMIT 1").fetchone()
     return row
 
+
+
+def context_feed_state(db_path):
+    """Return public social-source statuses; no network requests."""
+    with sqlite3.connect(db_path,timeout=15) as conn:
+        radar_init_db(conn)
+        return conn.execute(
+            "SELECT source,checked_utc,success_utc,error FROM radar_feed_state"
+        ).fetchall()
+
 def radar_text(db_path, now=None):
     now=_live_now(now)
     row=radar_latest(db_path)
@@ -1645,10 +1655,13 @@ def radar_text(db_path, now=None):
                 vol,100*buy)])
     else:
         parts.append("Binance Spot: нет свежих данных.")
-    parts.append("Новостной фон: {:.1f} усл. балла; независимых источников: {}."
+    parts.append("Новостной фон: {:.1f} усл. балла; источников с направленными свежими фактами: {}."
                  .format(news,sources))
-    parts.append("Обсуждения: оценка {} (второстепенный, нерепрезентативный источник)."
-                 .format(community))
+    if not any(row[2] and not row[3] for row in context_feed_state(db_path)):
+        parts.append("Обсуждения: данные пока недоступны — 0 не означает нейтральный фон.")
+    else:
+        parts.append("Обсуждения: оценка {} (ограниченная выборка, не весь рынок)."
+                     .format(community))
     parts.append("Почему: "+note)
     try:
         examples=json.loads(evidence)
@@ -1680,7 +1693,7 @@ def radar_sources_text(db_path, now=None):
         if row is None:
             lines.append(name+": ещё не проверено")
         elif row[3]:
-            lines.append(name+": ошибка последней загрузки (может быть временной)")
+            lines.append(name+": ошибка последней загрузки — "+str(row[3])[:145])
         else:
             lines.append(name+": работает, последняя проверка "+
                          dt.datetime.fromisoformat(row[1]).astimezone(

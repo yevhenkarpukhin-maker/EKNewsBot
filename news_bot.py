@@ -39,7 +39,7 @@ try:
 except ZoneInfoNotFoundError:
     # Older system timezone databases retain the historical spelling.
     KYIV = ZoneInfo("Europe/Kiev")
-USER_AGENT = "MarketNewsRadar/5.0.0 (+personal RSS reader; respects robots and usage terms)"
+USER_AGENT = "MarketNewsRadar/5.0.1 (+personal RSS reader; respects robots and usage terms)"
 LOG = logging.getLogger("market-news")
 
 
@@ -1090,16 +1090,70 @@ def _send_live_macro_due(stages):
 _RADAR_THREAD = None
 _RADAR_LOCK = threading.Lock()
 
+def _hn_algolia_fallback():
+    """Public HN Search API. Only published stories, no account or credential."""
+    url = ("https://hn.algolia.com/api/v1/search_by_date?"
+           + urllib.parse.urlencode({
+               "query": "bitcoin", "tags": "story", "hitsPerPage": 40
+           }))
+    payload = json.loads(http_get(url, timeout=12).decode("utf-8"))
+    rows = payload.get("hits") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("Неподходящий JSON публичного архива HN")
+    items = []
+    for hit in rows:
+        if not isinstance(hit, dict):
+            continue
+        title = text_only(str(hit.get("title") or hit.get("story_title") or ""))
+        item_id = str(hit.get("objectID") or "")
+        published = parse_date(str(hit.get("created_at") or ""))
+        if not title or not item_id.isdigit() or not published:
+            continue
+        items.append({
+            "title": title[:450], "published": published,
+            "link": "https://news.ycombinator.com/item?id=" + item_id
+        })
+    if not items:
+        raise ValueError("Публичный архив HN не вернул датированных обсуждений")
+    return items
+
+
+def _feed_failure_reason(exc):
+    """Give diagnostics, but never leak URLs, response bodies or credentials."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return "HTTP " + str(exc.code) + (
+            " (источник ограничил запросы)" if exc.code in (403, 429) else "")
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return "Тайм-аут/сбой соединения"
+    if isinstance(exc, urllib.error.URLError):
+        return "DNS/сетевой сбой или тайм-аут"
+    if isinstance(exc, ET.ParseError):
+        return "Ответ не является корректным RSS/XML"
+    if isinstance(exc, json.JSONDecodeError):
+        return "Ответ не является корректным JSON"
+    if isinstance(exc, ValueError):
+        return "Лента не содержит пригодных публикаций"
+    return "Ошибка ответа внешнего источника"
+
+
 def _fetch_discussion_source(item):
-    """Read only public published RSS, no scraping, account access or tokens."""
+    """Try official public RSS; HN has an independent free API fallback."""
     name, url = item
     try:
-        entries=parse_rss(http_get(url,timeout=11))
+        entries = parse_rss(http_get(url,timeout=11))
         if not entries:
-            raise ValueError("Нет доступных RSS-публикаций")
+            raise ValueError("Нет подходящих элементов RSS")
         return name, entries, None
-    except Exception:
-        return name, [], "Публичная лента недоступна или некорректна"
+    except Exception as exc:
+        primary_reason = _feed_failure_reason(exc)
+    if name == "Hacker News Bitcoin":
+        try:
+            return name, _hn_algolia_fallback(), None
+        except Exception as fallback_exc:
+            fallback_reason = _feed_failure_reason(fallback_exc)
+            return name, [], "RSS: {}; HN API: {}".format(
+                primary_reason, fallback_reason)
+    return name, [], primary_reason
 
 def _radar_social_refresh(now):
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -1226,7 +1280,7 @@ def handle_message(message):
         txt = ("Команды: /status — состояние; /recent — последние события; "
                "/trace НОМЕР — источники; /btc НОМЕР — изменение BTC; "
                "/forecast НОМЕР — сценарий и исторические аналоги; /signal НОМЕР — строгий фильтр LONG/SHORT; /stats — проверка сценариев; "
-               "/sources — ленты; /feederrors — ошибки лент; /history — исследование BTC; /macrofree — бесплатная статистика BTC; /nextmacro — будущие CPI/NFP/PPI; /macroevents — живой календарь; /macroresult — отчёт свечей; /radar — рыночный фон; /radarsources — источники обсуждений; /radarhistory — проверка предупреждений; /macro — факт против консенсуса; /importmacro — импорт локальных данных; /backfill — дозагрузить историю; /test — тест; /pause — пауза; /resume — возобновить; "
+               "/sources — ленты; /feederrors — ошибки лент; /history — исследование BTC; /macrofree — бесплатная статистика BTC; /nextmacro — будущие CPI/NFP/PPI; /macroevents — живой календарь; /macroresult — отчёт свечей; /radar — рыночный фон; /radarsources — источники обсуждений; /checksocial — повторная проверка лент; /radarhistory — проверка предупреждений; /macro — факт против консенсуса; /importmacro — импорт локальных данных; /backfill — дозагрузить историю; /test — тест; /pause — пауза; /resume — возобновить; "
                "/setrepo ВЛАДЕЛЕЦ/РЕПО — задать источник обновлений; /checkupdate — проверить; "
                "/update — установить проверенный выпуск и перезапустить. "
                "Все даты и время — Киев. Это мониторинг, не торговые сигналы.")
@@ -1280,6 +1334,20 @@ def handle_message(message):
         txt = radar_text()
     elif command == "/radarsources":
         txt = radarsources_text()
+    elif command == "/checksocial":
+        last = get_meta("last_social_manual")
+        now = now_utc()
+        try:
+            elapsed = (now - dt.datetime.fromisoformat(last)).total_seconds() if last else 9999
+        except ValueError:
+            elapsed = 9999
+        if elapsed < 180:
+            txt = "Проверка недавно запускалась. Посмотрите /radarsources."
+        elif start_radar_cycle(fetch_communities=True):
+            set_meta("last_social_manual", iso(now))
+            txt = "Начата проверка публичных обсуждений. После завершения откройте /radarsources."
+        else:
+            txt = "Радар уже выполняет проверку. Затем откройте /radarsources."
     elif command == "/radarhistory":
         txt = radarhistory_text()
     elif command == "/macrolive":

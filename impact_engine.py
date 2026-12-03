@@ -1281,3 +1281,431 @@ def live_macro_latest(db_path, now=None):
             f"Первый импульс и 15м: {pattern}.\n"
             "Данные Binance 1m, наблюдение — не торговый сигнал.")
 
+
+
+
+# --- v5: context radar. Research-only; does not advise or execute trades. ---
+import hashlib as _radar_hashlib
+
+RADAR_DISCUSSION_FEEDS = (
+    ("Mastodon #Bitcoin", "https://mastodon.social/tags/bitcoin.rss"),
+    ("Mastodon #Crypto", "https://mastodon.social/tags/crypto.rss"),
+    ("Hacker News Bitcoin", "https://hnrss.org/newest?q=bitcoin"),
+)
+RADAR_KIND = {
+    "early_down": "Нарастание негативного фона ДО существенного движения",
+    "early_up": "Нарастание позитивного фона ДО существенного движения",
+    "move_down": "Падение BTC УЖЕ началось",
+    "move_up": "Рост BTC УЖЕ начался",
+    "mixed": "Факторы противоречат друг другу",
+    "quiet": "Нет согласованного изменения фона",
+    "offline": "Биржевые данные недоступны или устарели",
+}
+
+def radar_init_db(conn):
+    conn.executescript("""CREATE TABLE IF NOT EXISTS radar_discussions (
+         uid TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT NOT NULL,
+         published_utc TEXT NOT NULL, seen_utc TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_radar_discussion_time
+         ON radar_discussions(published_utc);
+    CREATE TABLE IF NOT EXISTS radar_feed_state (
+         source TEXT PRIMARY KEY, checked_utc TEXT NOT NULL,
+         success_utc TEXT, error TEXT);
+    CREATE TABLE IF NOT EXISTS radar_snapshots (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         observed_utc TEXT NOT NULL, state TEXT NOT NULL,
+         price REAL, change5 REAL, change15 REAL,
+         volume_ratio REAL, buy_share REAL, news_score REAL,
+         news_sources INTEGER NOT NULL DEFAULT 0,
+         community_score INTEGER NOT NULL DEFAULT 0,
+         evidence TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_radar_snapshot_time
+         ON radar_snapshots(observed_utc);
+    CREATE TABLE IF NOT EXISTS radar_alerts (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         observed_utc TEXT NOT NULL, state TEXT NOT NULL,
+         baseline REAL NOT NULL, description TEXT NOT NULL,
+         outcome15 REAL, outcome_checked_utc TEXT);
+    CREATE INDEX IF NOT EXISTS idx_radar_alert_time
+         ON radar_alerts(observed_utc);
+    """)
+
+def radar_social_bias(text):
+    """Very limited keyword tag of public discussion; not sampled public opinion."""
+    x = (text or "").lower()
+    if re.search(r"\b(airdrop|giveaway|referral|guaranteed profit|100x|presale|join my|promo code)\b",x):
+        return 0
+    negative = re.search(
+        r"\b(bearish|selloff|sell-off|panic sell|dumping|capitulation|"
+        r"liquidation cascade|exchange insolvency|exchange hack|risk.off)\b",x)
+    positive = re.search(
+        r"\b(bullish|rally|strong demand|institutional inflows|"
+        r"bitcoin accumulation|buying pressure|breakout higher)\b",x)
+    return (1 if positive else 0) - (1 if negative else 0)
+
+def radar_store_discussions(db_path, source, entries, now=None, error=None):
+    """Only timestamps supplied by the source, no guessed publication times."""
+    now = _live_now(now)
+    inserted = 0
+    with sqlite3.connect(db_path, timeout=25) as conn:
+        radar_init_db(conn)
+        if error:
+            conn.execute("INSERT INTO radar_feed_state(source,checked_utc,success_utc,error) "
+                         "VALUES(?,?,NULL,?) ON CONFLICT(source) DO UPDATE SET "
+                         "checked_utc=excluded.checked_utc,error=excluded.error",
+                         (source,now.isoformat(),str(error)[:160]))
+            return 0
+        for row in entries[:60]:
+            title = str(row.get('title',''))[:450]
+            link = str(row.get('link',''))
+            pub = row.get('published')
+            if not title or not link.startswith('https://') or not pub:
+                continue
+            try:
+                publish = dt.datetime.fromisoformat(str(pub).replace("Z","+00:00"))
+                if publish.tzinfo is None:
+                    continue
+                publish = publish.astimezone(HISTORY_UTC)
+            except (ValueError,TypeError):
+                continue
+            age=(now-publish).total_seconds()
+            if not -120<=age<=7200:  # exclude old news, stickies and future posts
+                continue
+            if not re.search(r"\b(bitcoin|btc|crypto|exchange|fed|inflation|tariff)\b",title,re.I):
+                continue
+            uid = _radar_hashlib.sha256((source+"|"+link).encode()).hexdigest()
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO radar_discussions "
+                "(uid,source,title,published_utc,seen_utc) VALUES(?,?,?,?,?)",
+                (uid,source,title,publish.isoformat(),now.isoformat()))
+            inserted += int(cur.rowcount == 1)
+        conn.execute(
+            "INSERT INTO radar_feed_state(source,checked_utc,success_utc,error) "
+            "VALUES(?,?,?,NULL) ON CONFLICT(source) DO UPDATE SET "
+            "checked_utc=excluded.checked_utc,success_utc=excluded.success_utc,error=NULL",
+            (source,now.isoformat(),now.isoformat()))
+        conn.execute("DELETE FROM radar_discussions WHERE published_utc<?",
+                     ((now-dt.timedelta(days=14)).isoformat(),))
+    return inserted
+
+def radar_market(now=None, fetch=_history_fetch):
+    """Closed Binance Spot 1m candles only; quote volume and taker-buy quote share."""
+    now = _live_now(now)
+    address=("https://data-api.binance.vision/api/v3/klines?"
+             "symbol=BTCUSDT&interval=1m&limit=100")
+    data=json.loads(fetch(address,190_000,12).decode("utf-8"))
+    if not isinstance(data,list):
+        raise ValueError("Binance Spot: invalid data format")
+    accepted=[]
+    cutoff=int((now-dt.timedelta(seconds=5)).timestamp()*1000)
+    for candle in data:
+        try:
+            if not isinstance(candle,list) or len(candle)<11 or int(candle[6])>cutoff:
+                continue
+            open_m=int(candle[0])
+            close=float(candle[4])
+            quote=float(candle[7])
+            buyer=float(candle[10])
+            if min(close,quote,buyer)<=0 or buyer>quote*1.001:
+                continue
+            accepted.append((open_m,close,quote,buyer))
+        except (TypeError,ValueError):
+            continue
+    accepted.sort()
+    accepted=[x for i,x in enumerate(accepted) if i==0 or x[0]!=accepted[i-1][0]]
+    if len(accepted)<80:
+        raise ValueError("Binance Spot: insufficient closed minutes")
+    if (now.timestamp()*1000 - (accepted[-1][0]+60000)) > 180000:
+        raise ValueError("Binance Spot: stale closed candle")
+    if any(accepted[i][0]-accepted[i-1][0]!=60000
+           for i in range(len(accepted)-76,len(accepted))):
+        raise ValueError("Binance Spot: candle gaps")
+    price=accepted[-1][1]
+    change5=(price/accepted[-6][1]-1)*100
+    change15=(price/accepted[-16][1]-1)*100
+    quote5=sum(x[2] for x in accepted[-5:])
+    previous=accepted[-70:-5]
+    buckets=[sum(x[2] for x in previous[i:i+5]) for i in range(0,65,5)]
+    baseline=statistics.median(buckets)
+    ratio=quote5/baseline if baseline>0 else 0.0
+    buy5=sum(x[3] for x in accepted[-5:])/quote5
+    return dict(observed=now.isoformat(),minute=accepted[-1][0],price=price,
+                change5=change5,change15=change15,volume_ratio=ratio,
+                buy_share=buy5,closed=accepted)
+
+def radar_context(db_path, now=None):
+    """Latest genuine first-seen news + clearly labelled limited social sample."""
+    now=_live_now(now)
+    news_cut=(now-dt.timedelta(minutes=75)).isoformat()
+    social_cut=(now-dt.timedelta(minutes=90)).isoformat()
+    with sqlite3.connect(db_path,timeout=20) as conn:
+        radar_init_db(conn)
+        headlines=conn.execute(
+            "SELECT title,source,source_kind,first_seen,published,topic "
+            "FROM stories WHERE first_seen>=? ORDER BY first_seen DESC LIMIT 160",
+            (news_cut,)).fetchall()
+        discussions=conn.execute(
+            "SELECT title,source,published_utc FROM radar_discussions "
+            "WHERE published_utc>=? ORDER BY published_utc DESC LIMIT 100",
+            (social_cut,)).fetchall()
+        feeds=conn.execute(
+            "SELECT source,checked_utc,success_utc,error FROM radar_feed_state "
+            "ORDER BY source").fetchall()
+        upcoming=conn.execute(
+            "SELECT kind,scheduled_utc FROM live_macro_events "
+            "WHERE cancelled=0 AND scheduled_utc>=? AND scheduled_utc<=? "
+            "ORDER BY scheduled_utc LIMIT 1",
+            (now.isoformat(),(now+dt.timedelta(minutes=60)).isoformat())).fetchone()
+    value=0.0
+    independent=set()
+    evidence=[]
+    for title,source,kind,first,published,topic in headlines:
+        reason=scenario(title)
+        if reason.direction not in ('up','down') or reason.uncertain or reason.tag in (
+             'unclassified','commentary','crypto_wallet_transfer'):
+            continue
+        try:
+            lag=(dt.datetime.fromisoformat(first)-
+                 dt.datetime.fromisoformat(published)).total_seconds() if published else None
+            if lag is None or lag>25*60 or lag< -120:
+                continue
+        except (ValueError,TypeError):
+            continue
+        weight={'primary':1.8,'publisher':.85,'aggregator':.3,'archive':.15}.get(kind,.15)
+        if source in independent:
+            continue
+        independent.add(source)
+        direction=1 if reason.direction=='up' else -1
+        value+=weight*direction
+        if len(evidence)<3:
+            evidence.append(("+ " if direction==1 else "− ") +
+                            source+": "+title[:100])
+    bullish=bearish=0
+    social_names=set()
+    for title,source,published in discussions:
+        sign=radar_social_bias(title)
+        if sign>0: bullish+=1; social_names.add(source)
+        if sign<0: bearish+=1; social_names.add(source)
+    score=(1 if bullish-bearish>=3 else -1 if bearish-bullish>=3 else 0)
+    macro_upcoming = upcoming[0] if upcoming else None
+    return dict(news_score=max(-5,min(5,value)),news_sources=len(independent),
+                evidence=evidence,disc_count=len(discussions),
+                disc_positive=bullish,disc_negative=bearish,disc_score=score,
+                disc_sources=len(social_names),feeds=feeds,
+                macro_soon=macro_upcoming)
+
+def radar_decide(market,context):
+    """Visible rule labels; empirically UNVALIDATED. Never assign trade odds."""
+    if market is None:
+        return "offline", "Нет свежих закрытых минутных свечей Binance."
+    r5=market['change5']; r15=market['change15']
+    if r5<=-.55 or r15<=-1.0:
+        return "move_down","Цена уже снизилась: это не ранний прогноз."
+    if r5>=.55 or r15>=1.0:
+        return "move_up","Цена уже повысилась: это не ранний прогноз."
+    if abs(r5)>=.30 or abs(r15)>=.65:
+        return "quiet","Цена уже заметно сдвинулась; ранний вывод подавлен."
+    news=context['news_score']
+    volume=market['volume_ratio']
+    buyer=market['buy_share']
+    independent=context['news_sources']
+    community=context['disc_score']
+    sell_alignment=(news<=-1.7 and independent>=1 and buyer<=.42
+                    and volume>=1.20)
+    buy_alignment=(news>=1.7 and independent>=1 and buyer>=.58
+                   and volume>=1.20)
+    # Multiple independent news desks plus independently sampled discussion;
+    # avoid treating social-only posts as a trading forecast.
+    extra_down=(news<=-2.5 and independent>=2 and community<0
+                and buyer<=.46 and volume>=1.05)
+    extra_up=(news>=2.5 and independent>=2 and community>0
+              and buyer>=.54 and volume>=1.05)
+    if sell_alignment or extra_down:
+        return "early_down","Негативные факты и преобладание агрессивных продаж в закрытых свечах; сильного ценового движения пока нет."
+    if buy_alignment or extra_up:
+        return "early_up","Позитивные факты и преобладание агрессивных покупок в закрытых свечах; сильного ценового движения пока нет."
+    if independent>=2 and abs(news)<.7:
+        return "mixed","Подтверждённые новости разнонаправленные."
+    return "quiet","Совпадения независимых признаков раннего изменения пока нет."
+
+def radar_snapshot(db_path, market, context, now=None):
+    now=_live_now(now)
+    state,note=radar_decide(market,context)
+    with sqlite3.connect(db_path,timeout=20) as conn:
+        radar_init_db(conn)
+        conn.execute(
+            "INSERT INTO radar_snapshots "
+            "(observed_utc,state,price,change5,change15,volume_ratio,buy_share,"
+            "news_score,news_sources,community_score,evidence,note)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (now.isoformat(),state,market['price'] if market else None,
+             market['change5'] if market else None,
+             market['change15'] if market else None,
+             market['volume_ratio'] if market else None,
+             market['buy_share'] if market else None,
+             context['news_score'],context['news_sources'],context['disc_score'],
+             json.dumps(context['evidence'],ensure_ascii=False),note))
+        conn.execute(
+            "DELETE FROM radar_snapshots WHERE observed_utc<?",
+            ((now-dt.timedelta(days=30)).isoformat(),))
+    return state,note
+
+def radar_should_alert(db_path, now=None):
+    """Early warnings require two consistent separate checks; price moves don't."""
+    now=_live_now(now)
+    with sqlite3.connect(db_path,timeout=20) as conn:
+        radar_init_db(conn)
+        recent=conn.execute(
+            "SELECT observed_utc,state,price FROM radar_snapshots "
+            "ORDER BY id DESC LIMIT 2").fetchall()
+        if not recent:
+            return None
+        when,state,price=recent[0]
+        if not price or state not in ("early_down","early_up","move_down","move_up"):
+            return None
+        if (now-dt.datetime.fromisoformat(when)).total_seconds()>150:
+            return None
+        if state.startswith("early"):
+            if len(recent)<2 or recent[1][1]!=state:
+                return None
+            gap=(dt.datetime.fromisoformat(recent[0][0])-
+                 dt.datetime.fromisoformat(recent[1][0])).total_seconds()
+            if not 40<=gap<=300:
+                return None
+        last=conn.execute(
+            "SELECT observed_utc FROM radar_alerts WHERE state=? "
+            "ORDER BY id DESC LIMIT 1",(state,)).fetchone()
+        if last and (now-dt.datetime.fromisoformat(last[0])).total_seconds() < (
+                2700 if state.startswith("early") else 1200):
+            return None
+    return state
+
+def radar_alert_ack(db_path, state, description, price, now=None):
+    now=_live_now(now)
+    if state not in ("early_down","early_up","move_down","move_up"):
+        return
+    with sqlite3.connect(db_path,timeout=20) as conn:
+        radar_init_db(conn)
+        conn.execute("INSERT INTO radar_alerts(observed_utc,state,baseline,description)"
+                     " VALUES(?,?,?,?)",(now.isoformat(),state,float(price),description[:1000]))
+
+def radar_resolve(db_path, market, now=None):
+    """Check 15-min results only from CLOSED minutes. Not a proof of causality."""
+    now=_live_now(now)
+    candles=market.get("closed",[]) if market else []
+    closes={x[0]:x[1] for x in candles}
+    count=0
+    with sqlite3.connect(db_path,timeout=20) as conn:
+        radar_init_db(conn)
+        rows=conn.execute(
+            "SELECT id,observed_utc,baseline FROM radar_alerts "
+            "WHERE outcome15 IS NULL AND observed_utc>=?",
+            ((now-dt.timedelta(days=1)).isoformat(),)).fetchall()
+        for alert_id,seen,baseline in rows:
+            observed=dt.datetime.fromisoformat(seen)
+            if now<observed+dt.timedelta(minutes=16):
+                continue
+            target=(int(observed.timestamp())//60+15)*60000
+            if target not in closes:
+                continue
+            outcome=(closes[target]/baseline-1)*100
+            conn.execute(
+                "UPDATE radar_alerts SET outcome15=?,outcome_checked_utc=? "
+                "WHERE id=?",(outcome,now.isoformat(),alert_id))
+            count+=1
+    return count
+
+def radar_latest(db_path):
+    with sqlite3.connect(db_path,timeout=15) as conn:
+        radar_init_db(conn)
+        row=conn.execute(
+           "SELECT observed_utc,state,price,change5,change15,volume_ratio,buy_share,"
+           "news_score,news_sources,community_score,evidence,note "
+           "FROM radar_snapshots ORDER BY id DESC LIMIT 1").fetchone()
+    return row
+
+def radar_text(db_path, now=None):
+    now=_live_now(now)
+    row=radar_latest(db_path)
+    if not row:
+        return "Радар ещё не собрал первый снимок. Проверь /radarsources."
+    seen,state,price,r5,r15,vol,buy,news,sources,community,evidence,note=row
+    age=(now-dt.datetime.fromisoformat(seen)).total_seconds()
+    time_kyiv=dt.datetime.fromisoformat(seen).astimezone(
+        ZoneInfo("Europe/Kyiv")).strftime("%d.%m.%Y %H:%M:%S")
+    parts=[f"📡 BTC/USDT — рыночный контекст, {time_kyiv} (Киев)",
+           "Состояние: "+RADAR_KIND.get(state,state)]
+    if age>300:
+        parts.append("⚠️ Данные устарели (>5 минут). Это не текущий контекст.")
+    if price is not None:
+        parts.extend([
+            "Binance Spot: {:,.2f} USDT | 5м {:+.2f}% | 15м {:+.2f}%".format(price,r5,r15),
+            "Объём 5м: {:.2f}× обычного; агрессивные покупки: {:.0f}%".format(
+                vol,100*buy)])
+    else:
+        parts.append("Binance Spot: нет свежих данных.")
+    parts.append("Новостной фон: {:.1f} усл. балла; независимых источников: {}."
+                 .format(news,sources))
+    parts.append("Обсуждения: оценка {} (второстепенный, нерепрезентативный источник)."
+                 .format(community))
+    parts.append("Почему: "+note)
+    try:
+        examples=json.loads(evidence)
+    except (ValueError,TypeError):
+        examples=[]
+    if examples:
+        parts.append("Факторы: "+"; ".join(examples[:2]))
+    parts.append(
+        "Правила исследовательские, не откалиброваны на исторических исходах. "
+        "Ни раннее предупреждение, ни падение цены не дают прогноза или команды LONG/SHORT.")
+    return "\n".join(parts)[:3600]
+
+def radar_sources_text(db_path, now=None):
+    now=_live_now(now)
+    with sqlite3.connect(db_path,timeout=15) as conn:
+        radar_init_db(conn)
+        feeds=conn.execute("SELECT source,checked_utc,success_utc,error "
+                           "FROM radar_feed_state ORDER BY source").fetchall()
+        news=conn.execute(
+            "SELECT COUNT(*),COUNT(DISTINCT source) FROM stories WHERE first_seen>=?",
+            ((now-dt.timedelta(minutes=90)).isoformat(),)).fetchone()
+    lines=["📡 Источники исследовательского радара",
+           f"Новостей за 90м: {news[0]} (источников: {news[1]}).",
+           "Публичные обсуждения — ограниченная выборка Mastodon и Hacker News; "
+           "Reddit не подключается после прекращения RSS."]
+    status={row[0]:row for row in feeds}
+    for name,_ in RADAR_DISCUSSION_FEEDS:
+        row=status.get(name)
+        if row is None:
+            lines.append(name+": ещё не проверено")
+        elif row[3]:
+            lines.append(name+": ошибка последней загрузки (может быть временной)")
+        else:
+            lines.append(name+": работает, последняя проверка "+
+                         dt.datetime.fromisoformat(row[1]).astimezone(
+                            ZoneInfo("Europe/Kyiv")).strftime("%H:%M"))
+    lines.append("Устаревшие/неполные источники не считаются подтверждением настроения всего рынка.")
+    return "\n".join(lines)
+
+def radar_research_text(db_path):
+    with sqlite3.connect(db_path,timeout=15) as conn:
+        radar_init_db(conn)
+        all_count=conn.execute("SELECT COUNT(*) FROM radar_alerts").fetchone()[0]
+        complete=conn.execute("SELECT state,outcome15 FROM radar_alerts "
+                              "WHERE outcome15 IS NOT NULL").fetchall()
+    lines=["📚 Проверка исследовательских предупреждений BTC",
+           f"Предупреждений сохранено: {all_count}; с результатом 15м: {len(complete)}."]
+    if len(complete)<30:
+        lines.append("Меньше 30 наблюдений: нельзя оценивать направленную точность.")
+    else:
+        up=[r[1] for r in complete if r[0]=="early_up"]
+        down=[r[1] for r in complete if r[0]=="early_down"]
+        for tag,values in (("Позитивный ранний фон",up),("Негативный ранний фон",down)):
+            if values:
+                lines.append("{}: {} замеров, медиана последующих 15м {:+.2f}%."
+                             .format(tag,len(values),statistics.median(values)))
+    lines.append("Наблюдения не являются доказательством причинности или надёжности прогноза. "
+                 "Для испытания понадобится отдельная будущая контрольная выборка.")
+    return "\n".join(lines)
+

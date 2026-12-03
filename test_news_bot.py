@@ -21,6 +21,77 @@ ATOM = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Trump announc
 
 def main():
     assertions = 0
+
+    # v5 context radar: completely offline, no API account or trade execution.
+    with tempfile.TemporaryDirectory() as workdir:
+        path=Path(workdir)/'radar.sqlite3'
+        now=dt.datetime(2026,12,3,13,0,5,tzinfo=dt.timezone.utc)
+        with sqlite3.connect(path) as conn:
+            impact.radar_init_db(conn)
+            impact.live_macro_init(conn)
+            conn.execute("""CREATE TABLE stories (
+                title TEXT,source TEXT,source_kind TEXT,first_seen TEXT,
+                published TEXT,topic TEXT)""")
+            first=(now-dt.timedelta(minutes=11)).isoformat()
+            published=(now-dt.timedelta(minutes=12)).isoformat()
+            conn.execute("INSERT INTO stories VALUES(?,?,?,?,?,?)",
+                ('Trump imposes additional tariffs on imports', 'Official A',
+                 'primary',first,published,'Тарифы / торговля'))
+            conn.execute("INSERT INTO stories VALUES(?,?,?,?,?,?)",
+                ('US imposes new retaliatory tariffs on international trade', 'Official B',
+                 'primary',first,published,'Тарифы / торговля'))
+        assert impact.radar_social_bias('BTC is bullish')==1; assertions+=1
+        assert impact.radar_social_bias('BTC bearish and dumping')==-1; assertions+=1
+        assert impact.radar_social_bias('Buy my guaranteed profit airdrop!')==0; assertions+=1
+        social=[{'title':'BTC bearish mood', 'published':(now-dt.timedelta(minutes=5)).isoformat(),
+                 'link':'https://example.org/community/a'},
+                {'title':'BTC bearish old archive', 'published':(now-dt.timedelta(days=1)).isoformat(),
+                 'link':'https://example.org/community/b'}]
+        assert impact.radar_store_discussions(path,'Mastodon #Bitcoin',social,now)==1; assertions+=1
+        assert impact.radar_store_discussions(path,'Mastodon #Bitcoin',social,now)==0; assertions+=1
+        context=impact.radar_context(path,now)
+        assert context['news_score']<=-1.8 and context['news_sources']>=1; assertions+=1
+        assert context['disc_count']==1; assertions+=1
+        minute=int(now.timestamp())//60
+        raw=[]
+        for m in range(minute-100,minute):
+            quote=300.0 if m>=minute-5 else 100.0
+            close=100.0
+            raw.append([m*60000,'100','101','99',str(close),'0',
+                        m*60000+59999,str(quote),1,
+                        str(quote*.30),'0'])
+        def price_fixture(url, limit, timeout):
+            assert 'data-api.binance.vision' in url
+            return json.dumps(raw).encode()
+        market=impact.radar_market(now,fetch=price_fixture)
+        assert market['price']==100.0; assertions+=1
+        assert market['volume_ratio']>=2.9; assertions+=1
+        assert abs(market['buy_share']-.30)<.001; assertions+=1
+        state,note=impact.radar_decide(market,context)
+        assert state=='early_down'; assertions+=1
+        impact.radar_snapshot(path,market,context,now)
+        assert impact.radar_should_alert(path,now) is None; assertions+=1
+        at2=now+dt.timedelta(seconds=95)
+        impact.radar_snapshot(path,market,context,at2)
+        assert impact.radar_should_alert(path,at2)=='early_down'; assertions+=1
+        text=impact.radar_text(path,at2)
+        assert 'Нарастание негативного' in text and 'НЕ' not in text[:50]; assertions+=1
+        impact.radar_alert_ack(path,'early_down','Тест',market['price'],at2)
+        assert impact.radar_should_alert(path,at2) is None; assertions+=1
+        assert 'Предупреждений сохранено: 1' in impact.radar_research_text(path); assertions+=1
+        assert 'Mastodon #Bitcoin' in impact.radar_sources_text(path,at2); assertions+=1
+        # Once BTC is already moving, classify as observed motion, not "early".
+        moved=dict(market,change5=-.70,change15=-1.15)
+        assert impact.radar_decide(moved,context)[0]=='move_down'; assertions+=1
+        no_news=dict(context,news_score=0.0,news_sources=0)
+        assert impact.radar_decide(market,no_news)[0]=='quiet'; assertions+=1
+        try:
+            impact.radar_market(now+dt.timedelta(minutes=7),fetch=price_fixture)
+            raise AssertionError('stale Binance quote counted as live')
+        except ValueError:
+            assertions+=1
+
+
     # v4.4: scheduled BLS warnings + closed-candle measurements, offline only.
     with tempfile.TemporaryDirectory() as folder:
         db = Path(folder) / 'live_macro.db'

@@ -39,7 +39,7 @@ try:
 except ZoneInfoNotFoundError:
     # Older system timezone databases retain the historical spelling.
     KYIV = ZoneInfo("Europe/Kiev")
-USER_AGENT = "MarketNewsRadar/4.4.0 (+personal RSS reader; respects robots and usage terms)"
+USER_AGENT = "MarketNewsRadar/5.0.0 (+personal RSS reader; respects robots and usage terms)"
 LOG = logging.getLogger("market-news")
 
 
@@ -290,6 +290,7 @@ def init_db():
         macro.init_db(conn)
         impact.te_init_db(conn)
         impact.live_macro_init(conn)
+        impact.radar_init_db(conn)
         # A v1 SQLite file is retained; add only missing columns.
         columns = {row[1] for row in conn.execute("PRAGMA table_info(feed_state)")}
         if "next_check" not in columns:
@@ -948,6 +949,8 @@ def status_text():
             f"BTC: {btc_health}\n"
             f"Бесплатная статистика: /macrofree; календарь: /nextmacro\n"
             f"Живые макрособытия: /macroevents; последний отчёт: /macroresult\n"
+            f"Ранние признаки и фон: /radar; обсуждения: /radarsources\n"
+            f"Радар последний замер: {kyiv_time(get_meta('radar_last_check'))}\n"
             + ("Ленты с ошибками: " + ", ".join(x[0] for x in errors) if errors else ""))
 
 
@@ -1082,6 +1085,88 @@ def _send_live_macro_due(stages):
             LOG.warning("Отправка макроотчёта не выполнена (детали скрыты)")
 
 
+
+
+_RADAR_THREAD = None
+_RADAR_LOCK = threading.Lock()
+
+def _fetch_discussion_source(item):
+    """Read only public published RSS, no scraping, account access or tokens."""
+    name, url = item
+    try:
+        entries=parse_rss(http_get(url,timeout=11))
+        if not entries:
+            raise ValueError("Нет доступных RSS-публикаций")
+        return name, entries, None
+    except Exception:
+        return name, [], "Публичная лента недоступна или некорректна"
+
+def _radar_social_refresh(now):
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures=[pool.submit(_fetch_discussion_source,item)
+                 for item in impact.RADAR_DISCUSSION_FEEDS]
+        for job in as_completed(futures):
+            name, entries, error=job.result()
+            impact.radar_store_discussions(DB_PATH,name,entries,now,error)
+
+def start_radar_cycle(fetch_communities=False):
+    """Runs in a dedicated worker; Binance + RSS failures never stop Telegram."""
+    global _RADAR_THREAD
+    with _RADAR_LOCK:
+        if _RADAR_THREAD is not None and _RADAR_THREAD.is_alive():
+            return False
+        def worker():
+            now=now_utc()
+            try:
+                if fetch_communities:
+                    _radar_social_refresh(now)
+                try:
+                    market=impact.radar_market(
+                        now_utc(),
+                        fetch=lambda url, max_bytes, timeout: http_get(url,timeout=timeout))
+                    set_meta("radar_market_error","")
+                except Exception:
+                    market=None
+                    set_meta("radar_market_error","Binance не предоставил свежие закрытые свечи.")
+                moment=now_utc()
+                context=impact.radar_context(DB_PATH,moment)
+                state,note=impact.radar_snapshot(DB_PATH,market,context,moment)
+                impact.radar_resolve(DB_PATH,market,moment)
+                set_meta("radar_last_check",iso(moment))
+                if state in ("early_down","early_up","move_down","move_up") and (
+                        get_meta("paused","0")!="1" and paired_chat()):
+                    due=impact.radar_should_alert(DB_PATH,moment)
+                    if due:
+                        msg=impact.radar_text(DB_PATH,moment)
+                        try:
+                            result=send_message(paired_chat(),msg)
+                            if result.get("ok") is True:
+                                impact.radar_alert_ack(
+                                    DB_PATH,due,msg,market["price"],moment)
+                        except Exception:
+                            LOG.warning("Сбой отправки уведомления радара (детали скрыты)")
+                set_meta("radar_worker_error","")
+            except Exception:
+                set_meta("radar_worker_error","Ошибка обработки радара. /radarsources")
+                LOG.warning("Ошибка цикла новостного радара")
+        _RADAR_THREAD=threading.Thread(
+            target=worker,daemon=True,name="ek-market-radar")
+        _RADAR_THREAD.start()
+        return True
+
+
+def radar_text():
+    return impact.radar_text(DB_PATH)
+
+
+def radarsources_text():
+    return impact.radar_sources_text(DB_PATH)
+
+
+def radarhistory_text():
+    return impact.radar_research_text(DB_PATH)
+
+
 def macroevents_text():
     return impact.live_macro_status(DB_PATH)
 
@@ -1141,7 +1226,7 @@ def handle_message(message):
         txt = ("Команды: /status — состояние; /recent — последние события; "
                "/trace НОМЕР — источники; /btc НОМЕР — изменение BTC; "
                "/forecast НОМЕР — сценарий и исторические аналоги; /signal НОМЕР — строгий фильтр LONG/SHORT; /stats — проверка сценариев; "
-               "/sources — ленты; /feederrors — ошибки лент; /history — исследование BTC; /macrofree — бесплатная статистика BTC; /nextmacro — будущие CPI/NFP/PPI; /macroevents — живой календарь; /macroresult — отчёт свечей; /macro — факт против консенсуса; /importmacro — импорт локальных данных; /backfill — дозагрузить историю; /test — тест; /pause — пауза; /resume — возобновить; "
+               "/sources — ленты; /feederrors — ошибки лент; /history — исследование BTC; /macrofree — бесплатная статистика BTC; /nextmacro — будущие CPI/NFP/PPI; /macroevents — живой календарь; /macroresult — отчёт свечей; /radar — рыночный фон; /radarsources — источники обсуждений; /radarhistory — проверка предупреждений; /macro — факт против консенсуса; /importmacro — импорт локальных данных; /backfill — дозагрузить историю; /test — тест; /pause — пауза; /resume — возобновить; "
                "/setrepo ВЛАДЕЛЕЦ/РЕПО — задать источник обновлений; /checkupdate — проверить; "
                "/update — установить проверенный выпуск и перезапустить. "
                "Все даты и время — Киев. Это мониторинг, не торговые сигналы.")
@@ -1191,6 +1276,12 @@ def handle_message(message):
         txt = macroevents_text()
     elif command == "/macroresult":
         txt = macroresult_text()
+    elif command in ("/radar","/pulse"):
+        txt = radar_text()
+    elif command == "/radarsources":
+        txt = radarsources_text()
+    elif command == "/radarhistory":
+        txt = radarhistory_text()
     elif command == "/macrolive":
         txt = macrolive_text()
     elif command == "/tesync":
@@ -1294,11 +1385,21 @@ def main():
     next_live_check = 0
     next_live_refresh = 0
     next_te_poll = 0
+    next_radar_check = 0
+    next_social_check = 0
     offset = int(get_meta("tg_offset", "0"))
     next_poll = 0
     next_btc_poll = time.monotonic() + 20
     try:
         while True:
+            if time.monotonic() >= next_radar_check:
+                refresh_social = time.monotonic() >= next_social_check
+                if start_radar_cycle(fetch_communities=refresh_social):
+                    next_radar_check = time.monotonic() + 95
+                    if refresh_social:
+                        next_social_check = time.monotonic() + 600
+                else:
+                    next_radar_check = time.monotonic() + 8
             if time.monotonic() >= next_live_check:
                 refresh = time.monotonic() >= next_live_refresh
                 if start_live_macro_cycle(refresh=refresh):

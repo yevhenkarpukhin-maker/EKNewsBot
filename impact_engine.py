@@ -1747,10 +1747,13 @@ def radar_text(db_path, now=None, translate=None):
             "SELECT title FROM radar_discussions WHERE published_utc>=? "
             "ORDER BY published_utc DESC LIMIT 160",
             ((now-dt.timedelta(minutes=90)).isoformat(),)).fetchall()
-        upcoming=conn.execute(
-            "SELECT kind,scheduled_utc FROM live_macro_events WHERE cancelled=0 "
-            "AND scheduled_utc>=? ORDER BY scheduled_utc LIMIT 1",
-            (now.isoformat(),)).fetchone()
+        try:
+            upcoming=conn.execute(
+                "SELECT kind,scheduled_utc FROM live_macro_events WHERE cancelled=0 "
+                "AND scheduled_utc>=? ORDER BY scheduled_utc LIMIT 1",
+                (now.isoformat(),)).fetchone()
+        except sqlite3.OperationalError:
+            upcoming=None  # Existing test or older local DB has no BLS calendar yet.
     if metrics is not None:
         ratio,share,background,p3=metrics
         lines.append("Поток 3м: объём {:.2f}×; покупки {:.0f}% (часовой фон {:.0f}%); "
